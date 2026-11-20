@@ -1,0 +1,13 @@
+anyio==4.16.0
+certifi==2026.10.23
+flet==1.1.2
+flet-camera==1.1.2
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+msgpack==1.2.4
+oauthlib==4.0.1
+repath==0.9.0
+six==1.17.0
+typing_extensions==4.16.0

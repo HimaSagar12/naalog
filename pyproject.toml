@@ -1,0 +1,27 @@
+[project]
+name = "fitness-log"
+version = "0.1.0"
+description = "Simple daily text and photo log app built with Flet"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "flet>=1.1.2",
+    "flet-camera>=1.1.2",
+]
+
+[tool.flet]
+org = "com.sagar.fitnesslog"
+product = "Daily Log"
+
+[tool.flet.app]
+path = "src"
+module = "main"
+
+[tool.flet.android]
+min_sdk_version = 24
+target_sdk_version = 35
+
+[tool.flet.android.permission]
+"android.permission.CAMERA" = true
+"android.permission.READ_MEDIA_IMAGES" = true
+"android.permission.READ_EXTERNAL_STORAGE" = true

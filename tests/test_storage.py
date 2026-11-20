@@ -1,0 +1,130 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from storage import PageStore, resolve_data_dir
+
+
+class PageStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.store = PageStore(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_load_unsaved_date_returns_empty_page(self) -> None:
+        page = self.store.load_page("2026-11-20")
+        self.assertEqual(page.date, "2026-11-20")
+        self.assertEqual(page.text, "")
+        self.assertEqual(page.photos, [])
+        self.assertIsNone(page.updated_at)
+
+    def test_save_text_persists_json_and_notes_and_cleans_blank_page(self) -> None:
+        saved = self.store.save_text("2026-11-20", "30 min walk\n15 pushups")
+        self.assertEqual(saved.text, "30 min walk\n15 pushups")
+        self.assertIsNotNone(saved.updated_at)
+
+        pdir = self.store.page_dir("2026-11-20")
+        self.assertTrue((pdir / "page.json").is_file())
+        self.assertEqual((pdir / "notes.txt").read_text(encoding="utf-8"), "30 min walk\n15 pushups")
+
+        reloaded = self.store.load_page("2026-11-20")
+        self.assertEqual(reloaded.text, "30 min walk\n15 pushups")
+
+        # Clearing text with no photos deletes the empty directory
+        cleared = self.store.save_text("2026-11-20", "   \n  ")
+        self.assertEqual(cleared.text, "")
+        self.assertFalse(pdir.exists())
+
+    def test_add_photo_file_copies_uniquely_and_survives_source_deletion(self) -> None:
+        src_dir = self.root / "incoming"
+        src_dir.mkdir()
+        src = src_dir / "workout.jpg"
+        src.write_bytes(b"fake-jpeg-1")
+
+        name1 = self.store.add_photo_file("2026-11-20", src)
+        src.write_bytes(b"fake-jpeg-2")
+        name2 = self.store.add_photo_file("2026-11-20", src)
+        src.unlink()
+
+        self.assertNotEqual(name1, name2)
+        self.assertEqual(self.store.photo_path("2026-11-20", name1).read_bytes(), b"fake-jpeg-1")
+        self.assertEqual(self.store.photo_path("2026-11-20", name2).read_bytes(), b"fake-jpeg-2")
+
+        page = self.store.load_page("2026-11-20")
+        self.assertEqual(page.photos, [name1, name2])
+
+    def test_add_photo_bytes_writes_file_and_persists(self) -> None:
+        fname = self.store.add_photo_bytes("2026-11-19", b"\xff\xd8\xff\xe0test", ext=".jpg")
+        self.assertTrue(fname.endswith(".jpg"))
+        self.assertEqual(self.store.photo_path("2026-11-19", fname).read_bytes(), b"\xff\xd8\xff\xe0test")
+
+        page = self.store.load_page("2026-11-19")
+        self.assertEqual(page.photos, [fname])
+
+    def test_remove_photo_deletes_file_and_cleans_empty_dir(self) -> None:
+        fname = self.store.add_photo_bytes("2026-11-18", b"img-bytes", ext="png")
+        photo_file = self.store.photo_path("2026-11-18", fname)
+        self.assertTrue(photo_file.is_file())
+
+        after = self.store.remove_photo("2026-11-18", fname)
+        self.assertEqual(after.photos, [])
+        self.assertFalse(photo_file.exists())
+        self.assertFalse(self.store.page_dir("2026-11-18").exists())
+
+        # With text present, removing the photo preserves the text and directory
+        self.store.save_text("2026-11-18", "Stretching")
+        fname2 = self.store.add_photo_bytes("2026-11-18", b"img2")
+        after2 = self.store.remove_photo("2026-11-18", fname2)
+        self.assertEqual(after2.text, "Stretching")
+        self.assertEqual(after2.photos, [])
+        self.assertTrue(self.store.page_dir("2026-11-18").exists())
+
+    def test_load_page_drops_stale_missing_photo_entries(self) -> None:
+        fname1 = self.store.add_photo_bytes("2026-11-17", b"one")
+        fname2 = self.store.add_photo_bytes("2026-11-17", b"two")
+        self.store.photo_path("2026-11-17", fname1).unlink()
+
+        page = self.store.load_page("2026-11-17")
+        self.assertEqual(page.photos, [fname2])
+
+    def test_list_pages_sorted_newest_first_and_excludes_empty(self) -> None:
+        self.store.save_text("2026-11-10", "\n  Bench press 3x8  \nSquats 3x5")
+        self.store.save_text("2026-11-15", "Morning run " + ("x" * 100))
+        self.store.add_photo_bytes("2026-11-12", b"photo")
+        self.store.save_text("2026-11-14", "   ")  # empty, ignored
+
+        pages = self.store.list_pages()
+        self.assertEqual([p.date for p in pages], ["2026-11-15", "2026-11-12", "2026-11-10"])
+        self.assertLessEqual(len(pages[0].snippet), 70)
+        self.assertTrue(pages[0].snippet.endswith("..."))
+        self.assertEqual(pages[1].snippet, "")
+        self.assertEqual(pages[1].photo_count, 1)
+        self.assertEqual(pages[2].snippet, "Bench press 3x8")
+        self.assertEqual(pages[2].photo_count, 0)
+
+    def test_rejects_invalid_dates_and_path_traversal(self) -> None:
+        for bad_date in ["../evil", "20261120", "2026-02-30", "2026-11-20/extra", ""]:
+            with self.assertRaises(ValueError):
+                self.store.validate_date(bad_date)
+
+        for bad_name in ["../photo.jpg", "sub/photo.jpg", "..", ".", "", "a\\b.jpg"]:
+            with self.assertRaises(ValueError):
+                self.store.photo_path("2026-11-20", bad_name)
+
+    def test_resolve_data_dir_respects_flet_env_var(self) -> None:
+        with mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": "/tmp/flet_android_data"}):
+            self.assertEqual(resolve_data_dir(), Path("/tmp/flet_android_data"))
+        with mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": ""}, clear=False):
+            resolved = resolve_data_dir()
+            self.assertEqual(resolved.name, "local_data")
+
+
+if __name__ == "__main__":
+    unittest.main()
