@@ -10,16 +10,12 @@ dependencies = [
 ]
 
 [tool.flet]
-org = "com.sagar.fitnesslog"
+org = "com.sagar"
 product = "Daily Log"
 
 [tool.flet.app]
 path = "src"
 module = "main"
-
-[tool.flet.android]
-min_sdk_version = 24
-target_sdk_version = 35
 
 [tool.flet.android.permission]
 "android.permission.CAMERA" = true
