@@ -25,7 +25,7 @@ DANGER_COLOR = "#D97777"
 
 def _format_date_label(date_str: str) -> str:
     parsed = datetime.date.fromisoformat(date_str)
-    return parsed.strftime("%a, %b %-d, %Y") if sys.platform != "win32" else parsed.strftime("%a, %b %d, %Y")
+    return f"{parsed.strftime('%a, %b')} {parsed.day}, {parsed.year}"
 
 
 def main(page: ft.Page) -> None:
@@ -420,7 +420,8 @@ def main(page: ft.Page) -> None:
     notes_field = ft.TextField(
         value="",
         multiline=True,
-        expands=True,
+        expand=True,
+        fit_parent_size=True,
         border=ft.NoInputBorder(),
         bgcolor=ft.Colors.TRANSPARENT,
         color=TEXT_COLOR,
