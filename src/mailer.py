@@ -75,7 +75,7 @@ def build_summary_email(
     msg = EmailMessage()
     msg["From"] = username
     msg["To"] = recipient
-    msg["Subject"] = f"Daily Log — {summary.date}: {summary.title}"
+    msg["Subject"] = f"Fitness & Diet — {summary.date}: {summary.title}"
     msg.set_content(summary.markdown)
     msg.add_alternative(email_html, subtype="html")
 

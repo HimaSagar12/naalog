@@ -147,9 +147,17 @@ class UISmokeTests(unittest.TestCase):
             api_field = next(
                 c for c in dlg_controls if isinstance(c, ft.TextField) and c.label == "Gemini API Key"
             )
+            goal_field = next(
+                c
+                for c in dlg_controls
+                if isinstance(c, ft.TextField) and c.label == "Fitness & Diet Goal (optional)"
+            )
             api_field.value = "demo-api-key"
+            goal_field.value = "135g protein + 5K training"
             settings_dlg.actions[1].on_click(None)  # Save
-            self.assertEqual(SettingsStore(self.data_dir).load().gemini_api_key, "demo-api-key")
+            saved_settings = SettingsStore(self.data_dir).load()
+            self.assertEqual(saved_settings.gemini_api_key, "demo-api-key")
+            self.assertEqual(saved_settings.fitness_goal, "135g protein + 5K training")
 
             # Typing + switching dates flushes pending text and reloads it
             notes_field.value = "20m jog\nStretch"
@@ -170,7 +178,12 @@ class UISmokeTests(unittest.TestCase):
             store.save_summary(
                 today_str,
                 title="Morning Jog",
-                markdown="# Morning Jog\n\n- 20m jog\n- Stretch",
+                markdown=(
+                    "# Morning Jog\n\n"
+                    "| Exercise | Sets × Reps | Weight / Notes |\n"
+                    "| --- | --- | --- |\n"
+                    "| Jog | 1 | 20m easy |"
+                ),
                 html="<html><body><h1>Morning Jog</h1></body></html>",
                 model="gemini-3.5-flash-lite",
             )

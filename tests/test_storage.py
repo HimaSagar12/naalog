@@ -145,12 +145,14 @@ class PageStoreTests(unittest.TestCase):
         defaults = settings_store.load()
         self.assertEqual(defaults.gemini_api_key, "")
         self.assertEqual(defaults.gemini_model, "gemini-3.5-flash-lite")
+        self.assertEqual(defaults.fitness_goal, "")
         self.assertEqual(defaults.smtp_port, 465)
         self.assertTrue(defaults.attach_photos_to_email)
 
         updated = AppSettings(
             gemini_api_key="test-key",
             gemini_model="gemini-4-hydrogen",
+            fitness_goal="Lean cut, 130g protein",
             smtp_host="smtp.example.com",
             smtp_port=587,
             smtp_username="me@example.com",

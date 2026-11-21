@@ -263,6 +263,16 @@ def main(page: ft.Page) -> None:
             color=TEXT_COLOR,
             width=320,
         )
+        goal_field = ft.TextField(
+            label="Fitness & Diet Goal (optional)",
+            value=current.fitness_goal,
+            hint_text="e.g. Fat loss, 140g protein, 5K + strength",
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
         smtp_user_field = ft.TextField(
             label="Sender Email",
             value=current.smtp_username,
@@ -341,6 +351,7 @@ def main(page: ft.Page) -> None:
             updated = AppSettings(
                 gemini_api_key=(api_key_field.value or "").strip(),
                 gemini_model=(model_dropdown.value or DEFAULT_GEMINI_MODEL).strip(),
+                fitness_goal=(goal_field.value or "").strip(),
                 smtp_host=(smtp_host_field.value or "smtp.gmail.com").strip() or "smtp.gmail.com",
                 smtp_port=port_num,
                 smtp_username=(smtp_user_field.value or "").strip(),
@@ -366,6 +377,7 @@ def main(page: ft.Page) -> None:
                         ft.Text("Gemini (On-Demand)", size=13, weight=ft.FontWeight.W_500, color=ACCENT_COLOR),
                         api_key_field,
                         model_dropdown,
+                        goal_field,
                         ft.Divider(height=1, color=BORDER_COLOR),
                         ft.Text("Optional Email (SMTP)", size=13, weight=ft.FontWeight.W_500, color=MUTED_COLOR),
                         smtp_user_field,
@@ -488,6 +500,7 @@ def main(page: ft.Page) -> None:
                     settings.gemini_model,
                     latest_page,
                     photo_paths,
+                    fitness_goal=settings.fitness_goal,
                 )
                 saved = store.save_summary(
                     current_date,

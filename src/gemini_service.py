@@ -35,14 +35,30 @@ _MIME_BY_SUFFIX = {
 }
 _RETRY_DELAYS = (1.5, 3.5)
 
-SYSTEM_INSTRUCTION = """You summarize a user's personal daily fitness, nutrition, and activity log.
-Be calm, clear, factual, and zero-judgment (never preachy or overly enthusiastic).
-Combine the user's typed notes and every attached photo (including meal photos, gym/running photos, and Strava/Fitbit/smartwatch screenshots).
-Extract concrete numbers you can clearly see (distance, time, pace, heart rate, steps, calories, exercises, sets/reps/weight) without inventing details you cannot read.
-Format the response as clean Markdown:
-- Start with one short H1 title line: `# <Short Day Summary>` (for example `# Push Day & 5K Run` or `# Meals & Easy Walk`).
-- Group relevant items under concise `##` headings (such as `## Workouts & Activity`, `## Cardio & Stats`, `## Meals`, `## Notes`) — omit any section that has nothing logged.
-- Use concise `- ` bullet points inside each section."""
+SYSTEM_INSTRUCTION = """You are a calm, practical Fitness & Diet Analyst generating a structured daily fitness and nutrition report from the user's notes and photos.
+Tone: factual, clear, concise, and zero-judgment (no preachy lectures, no guilt, no hype).
+
+How to interpret inputs:
+- Combine typed notes with every attached photo: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract exact distance, duration, pace, heart rate, steps, calories burned), and meal photos.
+- For meal photos, recognize everyday and Indian/regional home-cooked foods accurately, estimate portions sensibly, and use the photo timestamps (when provided) to group meals (Breakfast, Lunch, Dinner, Snacks).
+- Never invent workouts, numbers, or foods not present in the notes or photos. Mark visual calorie/protein/macro estimates with `~`.
+
+Output format (clean Markdown, omitting any section with no logged data):
+1. First line must be one focused title: `# <Short Fitness & Diet Title>` (for example `# Push Day & High-Protein Meals` or `# 5K Run & Balanced Diet`).
+2. `## Quick Snapshot`
+   - Short scannable bullets covering **Training**, **Cardio / Activity**, **Est. Nutrition** (`~kcal`, `~protein` if food logged), and **Energy / Recovery** (only if noted).
+3. `## Workout Breakdown` *(omit if no training/activity logged)*
+   - For strength/resistance exercises, include a Markdown table:
+     | Exercise | Sets × Reps | Weight / Notes |
+     | --- | --- | --- |
+   - For cardio, steps, or Strava/Fitbit screenshots, add concise metric bullets below (or instead of) the table.
+4. `## Diet & Meals` *(omit if no food/drinks/supplements logged)*
+   - Include a Markdown table:
+     | Meal / Time | Food & Portion | Est. Calories & Protein |
+     | --- | --- | --- |
+   - Follow with a brief **Est. Daily Totals** bullet (`~kcal · ~protein · ~carbs · ~fat`) plus hydration or supplements if mentioned.
+5. `## Coaching Takeaways`
+   - 2–3 brief, practical, zero-judgment observations tied directly to today's log (e.g., protein vs training load, meal timing/recovery, and 1 concrete tweak for tomorrow)."""
 
 
 class GeminiError(Exception):
@@ -83,13 +99,15 @@ def build_multimodal_input(
     day_page: DayPage,
     photo_paths: list[Path],
     uploaded_uris: dict[Path, tuple[str, str]] | None = None,
+    fitness_goal: str = "",
 ) -> list[dict[str, Any]]:
     """Build the Gemini Interactions API input blocks for a single day's log."""
     notes = day_page.text.strip() or "(No typed notes — analyze the attached photos.)"
+    goal_line = f"Fitness & Diet Goal: {fitness_goal.strip()}\n\n" if fitness_goal.strip() else ""
     blocks: list[dict[str, Any]] = [
         {
             "type": "text",
-            "text": f"Date: {_format_long_date(day_page.date)}\n\nDaily notes:\n{notes}",
+            "text": f"Date: {_format_long_date(day_page.date)}\n\n{goal_line}Daily notes:\n{notes}",
         }
     ]
     existing = [p for p in photo_paths if p.is_file()]
@@ -201,6 +219,22 @@ def _format_inline_md(text: str) -> str:
     return escaped
 
 
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def _is_table_separator(line: str) -> bool:
+    if "|" not in line:
+        return False
+    cells = _split_table_row(line)
+    return bool(cells) and all(bool(re.fullmatch(r":?-{3,}:?", cell)) for cell in cells)
+
+
 def render_summary_html(
     date_str: str,
     title: str,
@@ -217,6 +251,12 @@ def render_summary_html(
     ul_style = "margin:6px 0 12px 0;padding-left:20px;"
     li_style = "margin:4px 0;"
     p_style = "margin:8px 0;"
+    table_style = "width:100%;border-collapse:collapse;margin:10px 0 14px 0;font-size:14px;"
+    th_style = (
+        "background:#f0f5f3;color:#23463b;text-align:left;"
+        "padding:8px 10px;border:1px solid #dfe5ea;font-weight:600;"
+    )
+    td_style = "padding:8px 10px;border:1px solid #e6ebf0;vertical-align:top;"
 
     body_parts: list[str] = []
     in_list = False
@@ -234,12 +274,53 @@ def render_summary_html(
             body_parts.append("</ul>")
             in_list = False
 
-    for raw_line in markdown_text.splitlines():
-        line = raw_line.strip()
+    lines = markdown_text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx].strip()
         if not line:
             _flush_paragraph()
             _close_list()
+            idx += 1
             continue
+
+        if "|" in line and idx + 1 < len(lines) and _is_table_separator(lines[idx + 1]):
+            _flush_paragraph()
+            _close_list()
+            headers = _split_table_row(line)
+            idx += 2
+            rows: list[list[str]] = []
+            while idx < len(lines):
+                row_line = lines[idx].strip()
+                if (
+                    not row_line
+                    or "|" not in row_line
+                    or row_line.startswith("#")
+                    or row_line.startswith("- ")
+                    or row_line.startswith("* ")
+                ):
+                    break
+                cells = _split_table_row(row_line)
+                if len(cells) < len(headers):
+                    cells.extend([""] * (len(headers) - len(cells)))
+                rows.append(cells[: len(headers)])
+                idx += 1
+
+            th_html = "".join(f'<th style="{th_style}">{_format_inline_md(h)}</th>' for h in headers)
+            tr_html = "".join(
+                "<tr>"
+                + "".join(f'<td style="{td_style}">{_format_inline_md(c)}</td>' for c in row)
+                + "</tr>"
+                for row in rows
+            )
+            body_parts.append(
+                f'<table style="{table_style}">'
+                f"<thead><tr>{th_html}</tr></thead>"
+                f"<tbody>{tr_html}</tbody>"
+                "</table>"
+            )
+            continue
+
         if line.startswith("### "):
             _flush_paragraph()
             _close_list()
@@ -261,6 +342,7 @@ def render_summary_html(
         else:
             _close_list()
             paragraph_lines.append(line)
+        idx += 1
 
     _flush_paragraph()
     _close_list()
@@ -289,7 +371,7 @@ def render_summary_html(
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
-        f"  <title>{safe_date} — {safe_title}</title>\n"
+        f"  <title>Fitness &amp; Diet · {safe_date} — {safe_title}</title>\n"
         "</head>\n"
         '<body style="margin:0;padding:0;background:#f5f7f9;color:#1f242d;'
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
@@ -297,7 +379,7 @@ def render_summary_html(
         '  <div style="background:#f5f7f9;padding:20px;">\n'
         '    <div style="max-width:640px;margin:0 auto;background:#ffffff;'
         'border:1px solid #e2e6ec;border-radius:12px;padding:24px;">\n'
-        f'      <div style="font-size:13px;color:#647082;margin-bottom:6px;">{safe_date}</div>\n'
+        f'      <div style="font-size:13px;color:#647082;margin-bottom:6px;">Fitness &amp; Diet · {safe_date}</div>\n'
         f"      {content_html}\n"
         "    </div>\n"
         "  </div>\n"
@@ -333,6 +415,7 @@ async def summarize_day(
     photo_paths: list[Path],
     client: httpx.AsyncClient | None = None,
     sleep_fn: Any = asyncio.sleep,
+    fitness_goal: str = "",
 ) -> SummaryResult:
     """Summarize a day's text notes and photos using the Gemini Interactions API."""
     clean_key = api_key.strip()
@@ -362,7 +445,10 @@ async def summarize_day(
                 )
 
         input_blocks = build_multimodal_input(
-            day_page, existing_photos, uploaded_uris=uploaded_uris
+            day_page,
+            existing_photos,
+            uploaded_uris=uploaded_uris,
+            fitness_goal=fitness_goal,
         )
         candidates = _candidate_models(model)
         last_error = "Gemini could not generate a summary right now. Please try again."

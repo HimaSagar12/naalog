@@ -63,6 +63,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 class AppSettings:
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    fitness_goal: str = ""
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 465
     smtp_username: str = ""
@@ -104,6 +105,7 @@ class SettingsStore:
         return AppSettings(
             gemini_api_key=_str("gemini_api_key", ""),
             gemini_model=_str("gemini_model", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL,
+            fitness_goal=_str("fitness_goal", ""),
             smtp_host=_str("smtp_host", "smtp.gmail.com") or "smtp.gmail.com",
             smtp_port=smtp_port,
             smtp_username=_str("smtp_username", ""),

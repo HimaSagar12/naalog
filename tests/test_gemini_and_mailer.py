@@ -31,8 +31,11 @@ class GeminiServiceTests(unittest.TestCase):
         img.write_bytes(b"\x89PNG\r\n\x1a\n")
         page = DayPage(date="2026-11-21", text="5km morning run")
 
-        blocks = gemini_service.build_multimodal_input(page, [img])
+        blocks = gemini_service.build_multimodal_input(
+            page, [img], fitness_goal="Fat loss + 130g protein"
+        )
         self.assertEqual(blocks[0]["type"], "text")
+        self.assertIn("Fitness & Diet Goal: Fat loss + 130g protein", str(blocks[0]["text"]))
         self.assertIn("5km morning run", str(blocks[0]["text"]))
         self.assertIn("added around 08:30", str(blocks[1]["text"]))
         self.assertEqual(blocks[2]["type"], "image")
@@ -55,11 +58,22 @@ class GeminiServiceTests(unittest.TestCase):
         html_doc = gemini_service.render_summary_html(
             "2026-11-21",
             "Run <script>alert(1)</script>",
-            "# Run <script>\n\n- **5 km** *easy* `zone 2`",
+            (
+                "# Run <script>\n\n"
+                "| Meal / Time | Food & Portion | Est. Calories & Protein |\n"
+                "| --- | --- | --- |\n"
+                "| Lunch · 13:15 | Dal + <b>rice</b> | ~550 kcal · ~22g |\n\n"
+                "- **5 km** *easy* `zone 2`"
+            ),
             photo_embeds=[("cid-1@dailylog.local", "Photo 1 · 08:30")],
         )
         self.assertIn("&lt;script&gt;", html_doc)
         self.assertNotIn("<script>alert(1)</script>", html_doc)
+        self.assertIn("&lt;b&gt;rice&lt;/b&gt;", html_doc)
+        self.assertIn("<table style=", html_doc)
+        self.assertIn("<th style=", html_doc)
+        self.assertIn("<td style=", html_doc)
+        self.assertIn("Fitness &amp; Diet · 2026-11-21", html_doc)
         self.assertIn("<strong>5 km</strong>", html_doc)
         self.assertIn("<em>easy</em>", html_doc)
         self.assertIn("<code style=", html_doc)
@@ -194,7 +208,7 @@ class MailerTests(unittest.TestCase):
         )
         msg_plain = mailer.build_summary_email(settings_plain, self.summary, [photo])
         self.assertEqual(msg_plain["To"], "me@gmail.com")
-        self.assertEqual(msg_plain["Subject"], "Daily Log — 2026-11-21: Easy 5K")
+        self.assertEqual(msg_plain["Subject"], "Fitness & Diet — 2026-11-21: Easy 5K")
         self.assertEqual(msg_plain.get_content_type(), "multipart/alternative")
         self.assertEqual(list(msg_plain.iter_attachments()), [])
 
