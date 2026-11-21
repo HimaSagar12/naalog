@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
 
 def resolve_data_dir() -> Path:
@@ -64,6 +64,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 class AppSettings:
     gemini_api_key: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    body_profile: str = ""
     fitness_goal: str = ""
     smtp_host: str = "smtp.gmail.com"
     smtp_port: int = 465
@@ -103,9 +104,13 @@ class SettingsStore:
             smtp_port = 465
 
         attach = raw.get("attach_photos_to_email", True)
+        saved_model = _str("gemini_model", DEFAULT_GEMINI_MODEL)
+        if not saved_model or saved_model == "gemini-4-hydrogen":
+            saved_model = DEFAULT_GEMINI_MODEL
         return AppSettings(
             gemini_api_key=_str("gemini_api_key", ""),
-            gemini_model=_str("gemini_model", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL,
+            gemini_model=saved_model,
+            body_profile=_str("body_profile", ""),
             fitness_goal=_str("fitness_goal", ""),
             smtp_host=_str("smtp_host", "smtp.gmail.com") or "smtp.gmail.com",
             smtp_port=smtp_port,
@@ -148,13 +153,18 @@ class DayPage:
     draft_text: str = ""
 
 
-def compute_page_fingerprint(day_page: DayPage, fitness_goal: str = "") -> str:
+def compute_page_fingerprint(
+    day_page: DayPage,
+    fitness_goal: str = "",
+    body_profile: str = "",
+) -> str:
     """Return a stable content hash so locking a draft does not falsely mark summaries stale."""
     payload = json.dumps(
         {
             "text": day_page.text.strip(),
             "photos": list(day_page.photos),
             "goal": fitness_goal.strip(),
+            "profile": body_profile.strip(),
         },
         sort_keys=True,
         ensure_ascii=False,

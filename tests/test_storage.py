@@ -153,14 +153,16 @@ class PageStoreTests(unittest.TestCase):
         settings_store = SettingsStore(self.root)
         defaults = settings_store.load()
         self.assertEqual(defaults.gemini_api_key, "")
-        self.assertEqual(defaults.gemini_model, "gemini-3.5-flash-lite")
+        self.assertEqual(defaults.gemini_model, "gemini-3.8-flash")
+        self.assertEqual(defaults.body_profile, "")
         self.assertEqual(defaults.fitness_goal, "")
         self.assertEqual(defaults.smtp_port, 465)
         self.assertTrue(defaults.attach_photos_to_email)
 
         updated = AppSettings(
             gemini_api_key="test-key",
-            gemini_model="gemini-4-hydrogen",
+            gemini_model="gemini-4-argon",
+            body_profile="28M, 178cm, 78kg, TDEE ~2500 kcal, target 1900 kcal",
             fitness_goal="Lean cut, 130g protein",
             smtp_host="smtp.example.com",
             smtp_port=587,
@@ -172,6 +174,12 @@ class PageStoreTests(unittest.TestCase):
         settings_store.save(updated)
         reloaded = settings_store.load()
         self.assertEqual(reloaded, updated)
+
+        # Legacy gemini-4-hydrogen model upgrades automatically to default gemini-3.8-flash
+        legacy_settings = AppSettings(gemini_api_key="test-key", gemini_model="gemini-4-hydrogen")
+        settings_store.save(legacy_settings)
+        migrated_settings = settings_store.load()
+        self.assertEqual(migrated_settings.gemini_model, "gemini-3.8-flash")
 
     def test_rejects_invalid_dates_and_path_traversal(self) -> None:
         for bad_date in ["../evil", "20261120", "2026-02-30", "2026-11-20/extra", ""]:
@@ -268,6 +276,10 @@ class PageStoreTests(unittest.TestCase):
         changed_page = self.store.save_draft(date_str, "300ml milk")
         self.assertNotEqual(fp_locked, compute_page_fingerprint(changed_page, fitness_goal="130g protein"))
         self.assertNotEqual(fp_locked, compute_page_fingerprint(locked_page, fitness_goal="150g protein"))
+        self.assertNotEqual(
+            fp_locked,
+            compute_page_fingerprint(locked_page, fitness_goal="130g protein", body_profile="TDEE 2500 kcal"),
+        )
 
         saved = self.store.save_summary(
             date_str,

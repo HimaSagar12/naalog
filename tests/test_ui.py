@@ -153,16 +153,23 @@ class UISmokeTests(unittest.TestCase):
             api_field = next(
                 c for c in dlg_controls if isinstance(c, ft.TextField) and c.label == "Gemini API Key"
             )
+            profile_field = next(
+                c
+                for c in dlg_controls
+                if isinstance(c, ft.TextField) and c.label == "Body Profile & Daily Targets (optional)"
+            )
             goal_field = next(
                 c
                 for c in dlg_controls
                 if isinstance(c, ft.TextField) and c.label == "Fitness & Diet Goal (optional)"
             )
             api_field.value = "demo-api-key"
+            profile_field.value = "28M, 178cm, 78kg, TDEE ~2500 kcal"
             goal_field.value = "135g protein + 5K training"
             settings_dlg.actions[1].on_click(None)  # Save
             saved_settings = SettingsStore(self.data_dir).load()
             self.assertEqual(saved_settings.gemini_api_key, "demo-api-key")
+            self.assertEqual(saved_settings.body_profile, "28M, 178cm, 78kg, TDEE ~2500 kcal")
             self.assertEqual(saved_settings.fitness_goal, "135g protein + 5K training")
 
             # Typing + switching dates auto-locks today's draft so returning doesn't expose it to backspace
@@ -355,7 +362,7 @@ class UISmokeTests(unittest.TestCase):
         summarize_calls: list[dict] = []
         send_calls: list[dict] = []
 
-        async def fake_summarize(api_key, model, page, photos, fitness_goal="", mode=None):
+        async def fake_summarize(api_key, model, page, photos, fitness_goal="", body_profile="", mode=None):
             summarize_calls.append({"date": page.date, "mode": mode, "text": page.text})
             return SummaryResult(
                 title="Evening Wrap",

@@ -84,6 +84,7 @@ async def auto_email_previous_day(
         y_summary,
         expected_mode="wrapup",
         fitness_goal=settings.fitness_goal,
+        body_profile=settings.body_profile,
     )
     if (
         y_summary is not None
@@ -100,6 +101,7 @@ async def auto_email_previous_day(
             y_page,
             existing_photos,
             fitness_goal=settings.fitness_goal,
+            body_profile=settings.body_profile,
             mode="wrapup",
         )
         y_summary = store.save_summary(
@@ -109,7 +111,7 @@ async def auto_email_previous_day(
             result.html,
             result.model,
             mode=result.mode,
-            source_hash=compute_page_fingerprint(y_page, settings.fitness_goal),
+            source_hash=compute_page_fingerprint(y_page, settings.fitness_goal, settings.body_profile),
         )
 
     if y_summary is None:
@@ -510,6 +512,19 @@ def main(page: ft.Page) -> None:
             color=TEXT_COLOR,
             width=320,
         )
+        profile_field = ft.TextField(
+            label="Body Profile & Daily Targets (optional)",
+            value=current.body_profile,
+            multiline=True,
+            min_lines=1,
+            max_lines=3,
+            hint_text="e.g. 28M, 178cm, 78kg, TDEE ~2500 kcal, target 1900 kcal / 130g protein",
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
         goal_field = ft.TextField(
             label="Fitness & Diet Goal (optional)",
             value=current.fitness_goal,
@@ -598,6 +613,7 @@ def main(page: ft.Page) -> None:
             updated = AppSettings(
                 gemini_api_key=(api_key_field.value or "").strip(),
                 gemini_model=(model_dropdown.value or DEFAULT_GEMINI_MODEL).strip(),
+                body_profile=(profile_field.value or "").strip(),
                 fitness_goal=(goal_field.value or "").strip(),
                 smtp_host=(smtp_host_field.value or "smtp.gmail.com").strip() or "smtp.gmail.com",
                 smtp_port=port_num,
@@ -624,6 +640,7 @@ def main(page: ft.Page) -> None:
                         ft.Text("Gemini (On-Demand)", size=13, weight=ft.FontWeight.W_500, color=ACCENT_COLOR),
                         api_key_field,
                         model_dropdown,
+                        profile_field,
                         goal_field,
                         ft.Divider(height=1, color=BORDER_COLOR),
                         ft.Text("Optional Email (SMTP)", size=13, weight=ft.FontWeight.W_500, color=MUTED_COLOR),
@@ -674,6 +691,7 @@ def main(page: ft.Page) -> None:
             current_summary,
             expected_mode=expected_mode,
             fitness_goal=settings.fitness_goal,
+            body_profile=settings.body_profile,
         )
         needs_auto_regen = summary_stale and bool(settings.gemini_api_key.strip())
 
@@ -783,6 +801,7 @@ def main(page: ft.Page) -> None:
                     latest_page,
                     photo_paths,
                     fitness_goal=latest_settings.fitness_goal,
+                    body_profile=latest_settings.body_profile,
                     mode=target_mode,
                 )
                 saved = store.save_summary(
@@ -792,7 +811,11 @@ def main(page: ft.Page) -> None:
                     result.html,
                     result.model,
                     mode=result.mode,
-                    source_hash=compute_page_fingerprint(latest_page, latest_settings.fitness_goal),
+                    source_hash=compute_page_fingerprint(
+                        latest_page,
+                        latest_settings.fitness_goal,
+                        latest_settings.body_profile,
+                    ),
                 )
                 current_summary = saved
                 refresh_summary_badge()
@@ -827,6 +850,7 @@ def main(page: ft.Page) -> None:
                 current_summary,
                 expected_mode=expected_email_mode,
                 fitness_goal=latest_settings.fitness_goal,
+                body_profile=latest_settings.body_profile,
             )
             if current_summary is None and not needs_refresh:
                 return

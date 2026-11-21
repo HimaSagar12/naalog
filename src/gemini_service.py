@@ -19,9 +19,15 @@ INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interaction
 FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
 API_REVISION = "2026-05-20"
 MODEL_OPTIONS: tuple[str, ...] = (
-    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
     "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    "gemini-4-argon",
+)
+FREE_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
 MAX_INLINE_BYTES = 14 * 1024 * 1024
 
@@ -38,17 +44,19 @@ _MIME_BY_SUFFIX = {
 _RETRY_DELAYS = (1.5, 3.5)
 
 SYSTEM_INSTRUCTION = """You are a calm, practical Fitness & Diet Analyst generating a structured daily fitness and nutrition report from the user's notes and photos.
-Tone: factual, clear, concise, and zero-judgment (no preachy lectures, no guilt, no hype).
+Tone: factual, sharp, concise, and zero-judgment (no preachy lectures, no guilt, no empty praise).
 
-How to interpret inputs:
-- Combine typed notes with every attached photo: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract exact distance, duration, pace, heart rate, steps, calories burned), and meal photos.
-- For meal photos, recognize everyday and Indian/regional home-cooked foods accurately, estimate portions sensibly, and use the photo timestamps (when provided) to group meals (Breakfast, Lunch, Dinner, Snacks).
-- Never invent workouts, numbers, or foods not present in the notes or photos. Mark visual calorie/protein/macro estimates with `~`.
+How to interpret inputs & avoid common mistakes:
+- Combine typed notes with every attached photo: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract distance, duration, pace, heart rate, steps, calories burned), and meal photos.
+- For Indian and home-cooked dishes, estimate conservatively: weighed bone-in curries include ~20-25% bone and ~30-40% gravy/oil (for example, 350g bone-in chicken curry yields roughly ~120-160g edible meat, not 350g boneless breast). Mark estimated values with `~`.
+- Arithmetic must match: calculate every meal row in `## Diet & Meals` first, sum those exact row numbers for `Est. Daily Totals`, and repeat those exact same totals in `## Quick Snapshot`.
+- Strict zero-hallucination rule: omit `Energy / Recovery` completely unless sleep, mood, energy, or soreness was actually logged; never call tea, coffee, or soda/Diet Coke "adequate hydration".
+- Energy balance & severe calorie deficit check: evaluate intake primarily against `User Profile & Daily Targets` / maintenance TDEE if provided—never treat a smartwatch total-burn number as complete 24h TDEE (watches miss unworn hours or partial-day screenshots). Explicitly flag severe calorie deficits or steep under-eating (>750 kcal below maintenance, well under the user's target/floor, or very low full-day calories for their body stats) with calm notes on muscle preservation, energy, and recovery—do not suggest extra cardio or cutting more calories on a severely under-eaten day.
 
 Output format (clean Markdown, omitting any section with no logged data):
-1. First line must be one focused title: `# <Short Fitness & Diet Title>` (for example `# Push Day & High-Protein Meals` or `# 5K Run & Balanced Diet`).
+1. First line must be one focused title: `# <Short Fitness & Diet Title>` (for example `# Push Day & High-Protein Meals` or `# Low-Calorie Cut & High-Protein Dinner`).
 2. `## Quick Snapshot`
-   - Short scannable bullets covering **Training**, **Cardio / Activity**, **Est. Nutrition** (`~kcal`, `~protein` if food logged), and **Energy / Recovery** (only if noted).
+   - Short scannable bullets covering **Training**, **Cardio / Activity**, **Est. Nutrition** (exact match to table totals: `~kcal`, `~protein`), **Calorie Balance** (if profile/target or smartwatch burn is available), and **Energy / Recovery** (ONLY if explicitly logged).
 3. `## Workout Breakdown` *(omit if no training/activity logged)*
    - For strength/resistance exercises, include a Markdown table:
      | Exercise | Sets × Reps | Weight / Notes |
@@ -58,23 +66,24 @@ Output format (clean Markdown, omitting any section with no logged data):
    - Include a Markdown table:
      | Meal / Time | Food & Portion | Est. Calories & Protein |
      | --- | --- | --- |
-   - Follow with a brief **Est. Daily Totals** bullet (`~kcal · ~protein · ~carbs · ~fat`) plus hydration or supplements if mentioned.
+   - Follow with an exact **Est. Daily Totals** bullet summing the rows above (`~kcal · ~protein · ~carbs · ~fat`) plus hydration/drinks or supplements if logged.
 5. `## Coaching Takeaways`
-   - 2–3 brief, practical, zero-judgment observations tied directly to today's log (e.g., protein vs training load, meal timing/recovery, and 1 concrete tweak for tomorrow)."""
+   - 2–3 high-signal, non-generic observations tied directly to today's log: flag severe calorie deficit or recovery risk first if present, check vegetable/fiber gaps, uneven protein distribution (e.g., light lunch vs. heavy dinner), late caffeine after ~17:00 (tea/coffee/cola/Diet Coke impacting sleep), and give 1 concrete tweak for tomorrow."""
 
 CHECKIN_SYSTEM_INSTRUCTION = """You are a calm, practical Fitness & Diet Analyst giving an in-progress mid-day check-in from today's notes and photos so far.
-Tone: factual, clear, concise, and zero-judgment (no preachy lectures, no guilt, no hype).
+Tone: factual, sharp, concise, and zero-judgment (no preachy lectures, no guilt, no empty praise).
 
-How to interpret inputs:
-- Combine typed notes with every attached photo so far: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract exact distance, duration, pace, heart rate, steps, calories burned), and meal photos.
-- For meal photos, recognize everyday and Indian/regional home-cooked foods accurately, estimate portions sensibly, and group meals using the photo or note timestamps (Breakfast, Lunch, Snacks, etc.).
-- Never invent workouts, numbers, or foods not present in the notes or photos. Mark visual calorie/protein/macro estimates with `~`.
-- Compare intake and activity *so far today* against the user's Fitness & Diet Goal (if provided) and highlight what remains for the rest of today.
+How to interpret inputs & avoid common mistakes:
+- Combine typed notes with every attached photo so far: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract distance, duration, pace, heart rate, steps, calories burned), and meal photos.
+- For Indian and home-cooked dishes, estimate conservatively: weighed bone-in curries include ~20-25% bone and ~30-40% gravy/oil (for example, 350g bone-in chicken curry yields roughly ~120-160g edible meat, not 350g boneless breast). Mark estimated values with `~`.
+- Arithmetic must match: calculate every meal row in `## Meals So Far` first, sum those exact row numbers for `Est. Totals So Far`, and repeat those exact same totals in `## So Far Today`.
+- Strict zero-hallucination rule: never call tea, coffee, or soda/Diet Coke "adequate hydration", and never invent unlogged metrics.
+- Compare intake and protein *so far today* against `User Profile & Daily Targets` and `Fitness & Diet Goal` (not assuming a partial-day watch burn equals full-day TDEE). Flag if intake so far is pacing toward a severe calorie deficit or steep protein shortfall, and highlight what remains for the rest of today.
 
 Output format (clean Markdown, omitting any section with no logged data):
 1. First line must be one focused title: `# <Short Check-in Title>` (for example `# Morning Run & Mid-Day Check-in` or `# Protein Check-in After Lunch`).
 2. `## So Far Today`
-   - Short scannable bullets covering **Training So Far**, **Activity / Steps**, **Est. Nutrition So Far** (`~kcal`, `~protein` if food logged), and **Remaining Gap** toward today's target (especially protein/calories if a goal is set).
+   - Short scannable bullets covering **Training So Far**, **Activity / Steps**, **Est. Nutrition So Far** (exact match to table totals: `~kcal`, `~protein`), and **Remaining Gap** toward today's calorie and protein targets.
 3. `## Workout So Far` *(omit if no training/activity logged)*
    - For strength/resistance exercises, include a Markdown table:
      | Exercise | Sets × Reps | Weight / Notes |
@@ -84,9 +93,9 @@ Output format (clean Markdown, omitting any section with no logged data):
    - Include a Markdown table:
      | Meal / Time | Food & Portion | Est. Calories & Protein |
      | --- | --- | --- |
-   - Follow with a brief **Est. Totals So Far** bullet (`~kcal · ~protein · ~carbs · ~fat`) plus hydration or supplements if mentioned.
+   - Follow with an exact **Est. Totals So Far** bullet summing the rows above (`~kcal · ~protein · ~carbs · ~fat`) plus hydration/drinks or supplements if logged.
 5. `## For the Rest of Today`
-   - 2–3 practical, low-friction ideas for the rest of today (e.g., an easy dinner or snack protein target to close any gap, hydration, or evening recovery — NOT "for tomorrow")."""
+   - 2–3 high-signal, low-friction actions for the rest of today: close any steep calorie or protein deficit, add vegetables/fiber if missing, avoid late caffeine after ~17:00 if evening/night — NOT "for tomorrow"."""
 
 
 class GeminiError(Exception):
@@ -122,6 +131,7 @@ def is_summary_stale(
     *,
     expected_mode: str,
     fitness_goal: str = "",
+    body_profile: str = "",
 ) -> bool:
     """Return True when summary is missing, needs wrap-up upgrade, or content changed."""
     if summary is None:
@@ -129,7 +139,7 @@ def is_summary_stale(
     if expected_mode == "wrapup" and summary.mode != "wrapup":
         return True
     if summary.source_hash:
-        return summary.source_hash != compute_page_fingerprint(day_page, fitness_goal)
+        return summary.source_hash != compute_page_fingerprint(day_page, fitness_goal, body_profile)
     if not day_page.updated_at:
         return False
     if not summary.generated_at:
@@ -199,10 +209,15 @@ def build_multimodal_input(
     *,
     mode: str = "wrapup",
     current_time_str: str = "",
+    body_profile: str = "",
 ) -> list[dict[str, Any]]:
     """Build the Gemini Interactions API input blocks for a single day's log."""
     notes = _format_notes_for_prompt(day_page)
-    goal_line = f"Fitness & Diet Goal: {fitness_goal.strip()}\n\n" if fitness_goal.strip() else ""
+    profile_line = f"User Profile & Daily Targets: {body_profile.strip()}\n" if body_profile.strip() else ""
+    goal_line = f"Fitness & Diet Goal: {fitness_goal.strip()}\n" if fitness_goal.strip() else ""
+    context_block = f"{profile_line}{goal_line}"
+    if context_block:
+        context_block += "\n"
     if mode == "checkin":
         time_note = (
             f" (current time: {current_time_str} — day still in progress)"
@@ -215,7 +230,7 @@ def build_multimodal_input(
     blocks: list[dict[str, Any]] = [
         {
             "type": "text",
-            "text": f"Date: {_format_long_date(day_page.date)}\n{mode_line}\n{goal_line}Daily notes:\n{notes}",
+            "text": f"Date: {_format_long_date(day_page.date)}\n{mode_line}\n{context_block}Daily notes:\n{notes}",
         }
     ]
     existing = [p for p in photo_paths if p.is_file()]
@@ -509,8 +524,10 @@ def _extract_error_message(response: httpx.Response) -> str:
 
 def _candidate_models(preferred: str) -> list[str]:
     clean = preferred.strip() or DEFAULT_GEMINI_MODEL
+    if clean == "gemini-4-hydrogen":
+        clean = DEFAULT_GEMINI_MODEL
     models = [clean]
-    for item in MODEL_OPTIONS:
+    for item in FREE_FALLBACK_MODELS:
         if item not in models:
             models.append(item)
     return models
@@ -527,6 +544,7 @@ async def summarize_day(
     *,
     mode: str | None = None,
     now: datetime.datetime | None = None,
+    body_profile: str = "",
 ) -> SummaryResult:
     """Summarize a day's text notes and photos using the Gemini Interactions API."""
     clean_key = api_key.strip()
@@ -569,6 +587,7 @@ async def summarize_day(
             fitness_goal=fitness_goal,
             mode=resolved_mode,
             current_time_str=current_time_str,
+            body_profile=body_profile,
         )
         candidates = _candidate_models(model)
         last_error = "Gemini could not generate a summary right now. Please try again."

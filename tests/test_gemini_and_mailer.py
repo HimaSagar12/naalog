@@ -142,6 +142,8 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertFalse(captured_bodies[0]["store"])
 
     def test_summarize_day_retries_503_and_falls_back_on_404(self) -> None:
+        self.assertNotIn("gemini-4-argon", gemini_service._candidate_models("gemini-3.8-flash"))
+        self.assertEqual(gemini_service._candidate_models("gemini-4-hydrogen")[0], "gemini-3.8-flash")
         page = DayPage(date="2026-11-21", text="20m walk")
         calls: list[str] = []
 
@@ -149,9 +151,9 @@ class GeminiServiceTests(unittest.TestCase):
             body = json.loads(request.content.decode("utf-8"))
             model = body["model"]
             calls.append(model)
-            if model == "gemini-4-hydrogen":
+            if model == "gemini-4-argon":
                 return httpx.Response(503, json={"error": {"message": "busy"}})
-            if len([m for m in calls if m == "gemini-3.5-flash-lite"]) == 1:
+            if len([m for m in calls if m == "gemini-3.8-flash"]) == 1:
                 return httpx.Response(503, json={"error": {"message": "retry once"}})
             return httpx.Response(
                 200,
@@ -168,12 +170,12 @@ class GeminiServiceTests(unittest.TestCase):
             transport = httpx.MockTransport(handler)
             async with httpx.AsyncClient(transport=transport) as client:
                 return await gemini_service.summarize_day(
-                    "test-key", "gemini-4-hydrogen", page, [], client=client, sleep_fn=noop_sleep
+                    "test-key", "gemini-4-argon", page, [], client=client, sleep_fn=noop_sleep
                 )
 
         res = asyncio.run(_run())
-        self.assertEqual(res.model, "gemini-3.5-flash-lite")
-        self.assertEqual(calls, ["gemini-4-hydrogen"] * 3 + ["gemini-3.5-flash-lite"] * 2)
+        self.assertEqual(res.model, "gemini-3.8-flash")
+        self.assertEqual(calls, ["gemini-4-argon"] * 3 + ["gemini-3.8-flash"] * 2)
 
     def test_summarize_day_auth_failure_does_not_retry(self) -> None:
         page = DayPage(date="2026-11-21", text="Walk")
@@ -296,17 +298,25 @@ class GeminiServiceTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=transport) as client:
                 return await gemini_service.summarize_day(
                     "test-key",
-                    "gemini-3.5-flash-lite",
+                    "gemini-3.8-flash",
                     page,
                     [],
                     client=client,
                     now=datetime.datetime(2026, 11, 21, 14, 15),
+                    body_profile="28M, 178cm, 78kg, TDEE ~2500 kcal",
                 )
 
         res = asyncio.run(_run_checkin())
         self.assertEqual(res.mode, "checkin")
         self.assertEqual(captured_bodies[0]["system_instruction"], gemini_service.CHECKIN_SYSTEM_INSTRUCTION)
-        self.assertIn("Mid-day check-in (current time: 14:15", captured_bodies[0]["input"][0]["text"])
+        prompt_text = captured_bodies[0]["input"][0]["text"]
+        self.assertIn("Mid-day check-in (current time: 14:15", prompt_text)
+        self.assertIn("User Profile & Daily Targets: 28M, 178cm, 78kg, TDEE ~2500 kcal", prompt_text)
+        for instr in (gemini_service.SYSTEM_INSTRUCTION, gemini_service.CHECKIN_SYSTEM_INSTRUCTION):
+            self.assertIn("bone-in", instr)
+            self.assertIn("severe calorie deficit", instr)
+            self.assertIn("sum those exact row numbers", instr)
+            self.assertIn("caffeine", instr)
 
 
 class MailerTests(unittest.TestCase):
