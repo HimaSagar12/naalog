@@ -12,7 +12,7 @@ import httpx
 
 import gemini_service
 import mailer
-from storage import AppSettings, DayPage, DaySummary
+from storage import AppSettings, DayPage, DaySummary, NoteEntry
 
 
 class GeminiServiceTests(unittest.TestCase):
@@ -40,6 +40,21 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertIn("added around 08:30", str(blocks[1]["text"]))
         self.assertEqual(blocks[2]["type"], "image")
         self.assertEqual(blocks[2]["mime_type"], "image/png")
+
+    def test_multimodal_input_formats_locked_entries_and_draft(self) -> None:
+        page = DayPage(
+            date="2026-11-21",
+            text="Breakfast: eggs\n\nWalk 30m\n\nDinner: soup",
+            locked_entries=[
+                NoteEntry(text="Breakfast: eggs", created_at="2026-11-21T08:45:10+05:30"),
+                NoteEntry(text="Walk 30m", created_at=None),
+            ],
+            draft_text="Dinner: soup",
+        )
+        blocks = gemini_service.build_multimodal_input(page, [])
+        body = str(blocks[0]["text"])
+        self.assertIn("[08:45] Breakfast: eggs", body)
+        self.assertIn("\n\nWalk 30m\n\nDinner: soup", body)
 
     def test_extract_output_text_and_render_html_escaping(self) -> None:
         payload = {

@@ -32,6 +32,7 @@ class _FakePage:
         self.spacing = None
         self.controls: list[object] = []
         self.dialogs: list[object] = []
+        self.on_app_lifecycle_state_change = None
 
     def add(self, *controls: object) -> None:
         self.controls.extend(controls)
@@ -159,13 +160,19 @@ class UISmokeTests(unittest.TestCase):
             self.assertEqual(saved_settings.gemini_api_key, "demo-api-key")
             self.assertEqual(saved_settings.fitness_goal, "135g protein + 5K training")
 
-            # Typing + switching dates flushes pending text and reloads it
+            # Typing + switching dates auto-locks today's draft so returning doesn't expose it to backspace
             notes_field.value = "20m jog\nStretch"
             notes_field.on_change(None)
             prev_btn.on_click(None)
             self.assertEqual(notes_field.value, "")
             next_btn.on_click(None)
-            self.assertEqual(notes_field.value, "20m jog\nStretch")
+            self.assertEqual(notes_field.value, "")
+            locked_controls: list[object] = []
+            for ctrl in fake_page.controls:
+                locked_controls.extend(_walk_controls(ctrl))
+            detectors = [c for c in locked_controls if isinstance(c, ft.GestureDetector)]
+            self.assertEqual(len(detectors), 1)
+            self.assertEqual(detectors[0].content.content.value, "20m jog\nStretch")
 
             # Date picker opens cleanly
             date_pill.on_click(None)
@@ -221,6 +228,115 @@ class UISmokeTests(unittest.TestCase):
             self.assertEqual(len(tiles), 1)
             self.assertIn("Summary", tiles[0].subtitle.value)
             pages_dlg.actions[0].on_click(None)
+
+    def test_auto_lock_double_tap_unlock_and_draft_undo(self) -> None:
+        fake_page = _FakePage()
+        today_str = datetime.date.today().isoformat()
+
+        def walk_all(page_obj: _FakePage) -> list[object]:
+            items: list[object] = []
+            for ctrl in page_obj.controls:
+                items.extend(_walk_controls(ctrl))
+            return items
+
+        with mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": str(self.data_dir)}):
+            main.main(fake_page)
+            controls = walk_all(fake_page)
+            draft_field = next(c for c in controls if isinstance(c, ft.TextField))
+            undo_btn = next(c for c in controls if isinstance(c, ft.IconButton) and c.tooltip == "Undo")
+            lock_btn = next(c for c in controls if isinstance(c, ft.IconButton) and c.tooltip == "Lock entry")
+
+            self.assertFalse(undo_btn.visible)
+            self.assertFalse(lock_btn.visible)
+
+            # Type, edit, accidentally clear, then undo back cleanly
+            draft_field.value = "10:00 Oats"
+            draft_field.on_change(None)
+            self.assertTrue(undo_btn.visible)
+            self.assertTrue(lock_btn.visible)
+
+            draft_field.value = "10:00 Oats + typo"
+            draft_field.on_change(None)
+            draft_field.value = ""
+            draft_field.on_change(None)
+            self.assertTrue(undo_btn.visible)
+            self.assertFalse(lock_btn.visible)
+
+            undo_btn.on_click(None)
+            self.assertEqual(draft_field.value, "10:00 Oats + typo")
+            undo_btn.on_click(None)
+            self.assertEqual(draft_field.value, "10:00 Oats")
+
+            # Manual lock button moves active draft into a locked block
+            lock_btn.on_click(None)
+            self.assertEqual(draft_field.value, "")
+            self.assertFalse(undo_btn.visible)
+            self.assertFalse(lock_btn.visible)
+
+            # App lifecycle background pause auto-locks the next draft
+            draft_field.value = "13:00 Lunch"
+            draft_field.on_change(None)
+            self.assertIsNotNone(fake_page.on_app_lifecycle_state_change)
+            fake_page.on_app_lifecycle_state_change(
+                ft.AppLifecycleStateChangeEvent(
+                    name="change",
+                    control=fake_page,
+                    state=ft.AppLifecycleState.PAUSE,
+                )
+            )
+            self.assertEqual(draft_field.value, "")
+            controls = walk_all(fake_page)
+            locked_col = next(
+                c for c in controls if isinstance(c, ft.Column) and c.tight and c.scroll == ft.ScrollMode.AUTO
+            )
+            detectors = list(locked_col.controls)
+            self.assertEqual([d.content.content.value for d in detectors], ["10:00 Oats", "13:00 Lunch"])
+
+            # Double-tap first block to unlock inline, edit, and lock back via Check button
+            detectors[0].on_double_tap(None)
+            controls = walk_all(fake_page)
+            inline_field = next(c for c in controls if isinstance(c, ft.TextField) and c is not draft_field)
+            self.assertEqual(inline_field.value, "10:00 Oats")
+            done_btn = next(
+                c for c in controls if isinstance(c, ft.IconButton) and c.tooltip == "Lock edited block"
+            )
+            inline_field.value = "10:00 Oats + berries"
+            done_btn.on_click(None)
+
+            detectors = list(locked_col.controls)
+            self.assertEqual(
+                [d.content.content.value for d in detectors],
+                ["10:00 Oats + berries", "13:00 Lunch"],
+            )
+
+            # Double-tap second block, clear it, and focus draft_field to delete that block cleanly
+            detectors[1].on_double_tap(None)
+            controls = walk_all(fake_page)
+            inline_field = next(c for c in controls if isinstance(c, ft.TextField) and c is not draft_field)
+            inline_field.value = "   "
+            draft_field.on_focus(None)
+
+            store = PageStore(self.data_dir)
+            saved = store.load_page(today_str)
+            self.assertEqual([e.text for e in saved.locked_entries], ["10:00 Oats + berries"])
+            self.assertEqual(saved.draft_text, "")
+
+            # Leftover draft on disk is auto-locked on app startup
+            store.save_draft(today_str, "19:30 Evening walk")
+            restarted_page = _FakePage()
+            main.main(restarted_page)
+            restarted_controls = walk_all(restarted_page)
+            restarted_draft = next(c for c in restarted_controls if isinstance(c, ft.TextField))
+            self.assertEqual(restarted_draft.value, "")
+            restarted_col = next(
+                c
+                for c in restarted_controls
+                if isinstance(c, ft.Column) and c.tight and c.scroll == ft.ScrollMode.AUTO
+            )
+            self.assertEqual(
+                [d.content.content.value for d in restarted_col.controls],
+                ["10:00 Oats + berries", "19:30 Evening walk"],
+            )
 
     def test_camera_dialog_constructs_and_handles_missing_camera(self) -> None:
         fake_page = _FakePage()

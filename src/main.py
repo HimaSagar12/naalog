@@ -25,11 +25,20 @@ from storage import (  # noqa: E402
 
 BG_COLOR = "#15171C"
 SURFACE_COLOR = "#1C2028"
+LOCKED_BG = "#222832"
+LOCKED_TEXT = "#CBD3DC"
+EDITING_BG = "#191D24"
 BORDER_COLOR = "#2A303B"
 ACCENT_COLOR = "#7FA99B"
 TEXT_COLOR = "#E6EAEF"
 MUTED_COLOR = "#8E97A4"
 DANGER_COLOR = "#D97777"
+MAX_UNDO_STEPS = 25
+_LOCK_LIFECYCLE_STATES = {
+    ft.AppLifecycleState.PAUSE,
+    ft.AppLifecycleState.HIDE,
+    ft.AppLifecycleState.DETACH,
+}
 
 
 def _format_date_label(date_str: str) -> str:
@@ -44,6 +53,10 @@ def main(page: ft.Page) -> None:
     current_page_data = DayPage(date=current_date)
     save_task: object | None = None
     dirty = False
+    editing_index: int | None = None
+    editing_field: ft.TextField | None = None
+    undo_stack: list[str] = []
+    last_draft_snapshot = ""
 
     page.title = "Daily Log"
     page.bgcolor = BG_COLOR
@@ -85,36 +98,180 @@ def main(page: ft.Page) -> None:
         summary_icon.color = ACCENT_COLOR if has_summary else TEXT_COLOR
         summary_label.color = ACCENT_COLOR if has_summary else TEXT_COLOR
 
+    def update_editor_actions() -> None:
+        has_draft = bool((draft_field.value or "").strip())
+        has_undo = len(undo_stack) > 0
+        undo_btn.visible = has_undo
+        lock_btn.visible = has_draft
+        editor_actions_row.visible = has_undo or has_draft
+
+    def render_locked_entries() -> None:
+        nonlocal editing_field
+        editing_field = None
+        entries = current_page_data.locked_entries
+        controls: list[ft.Control] = []
+        for idx, entry in enumerate(entries):
+            if idx == editing_index:
+                inline_field = ft.TextField(
+                    value=entry.text,
+                    multiline=True,
+                    min_lines=1,
+                    max_lines=6,
+                    autofocus=True,
+                    expand=True,
+                    border=ft.NoInputBorder(),
+                    bgcolor=ft.Colors.TRANSPARENT,
+                    color=TEXT_COLOR,
+                    cursor_color=ACCENT_COLOR,
+                    text_size=15,
+                )
+                editing_field = inline_field
+                done_btn = ft.IconButton(
+                    icon=ft.Icons.CHECK,
+                    icon_color=ACCENT_COLOR,
+                    icon_size=18,
+                    width=32,
+                    height=32,
+                    padding=ft.Padding.all(4),
+                    tooltip="Lock edited block",
+                    on_click=lambda _: finish_editing_locked(),
+                )
+                controls.append(
+                    ft.Container(
+                        bgcolor=EDITING_BG,
+                        border_radius=10,
+                        border=ft.Border.all(1, ACCENT_COLOR),
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                        content=ft.Row(
+                            spacing=6,
+                            vertical_alignment=ft.CrossAxisAlignment.START,
+                            controls=[inline_field, done_btn],
+                        ),
+                    )
+                )
+            else:
+                controls.append(
+                    ft.GestureDetector(
+                        on_double_tap=lambda _, i=idx: start_editing_locked(i),
+                        content=ft.Container(
+                            bgcolor=LOCKED_BG,
+                            border_radius=10,
+                            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                            content=ft.Text(
+                                entry.text,
+                                size=15,
+                                color=LOCKED_TEXT,
+                                selectable=False,
+                            ),
+                        ),
+                    )
+                )
+        locked_column.controls = controls
+        locked_box.visible = len(controls) > 0
+
     def flush_pending_save() -> None:
-        nonlocal save_task, dirty
+        nonlocal save_task, dirty, current_page_data
         if save_task is not None and not save_task.done():
             save_task.cancel()
         save_task = None
         if dirty:
-            store.save_text(current_date, notes_field.value or "")
+            current_page_data = store.save_draft(current_date, draft_field.value or "")
             dirty = False
             status_text.value = "Saved"
 
+    def finish_editing_locked(save: bool = True, update_ui: bool = True) -> None:
+        nonlocal editing_index, editing_field, current_page_data
+        if editing_index is None:
+            return
+        idx = editing_index
+        field = editing_field
+        editing_index = None
+        editing_field = None
+        if save and field is not None:
+            current_page_data = store.update_locked_entry(current_date, idx, field.value or "")
+            status_text.value = "Saved"
+        render_locked_entries()
+        if update_ui:
+            page.update()
+
+    def start_editing_locked(index: int) -> None:
+        nonlocal editing_index
+        if editing_index == index:
+            return
+        if editing_index is not None:
+            finish_editing_locked(update_ui=False)
+        flush_pending_save()
+        if not (0 <= index < len(current_page_data.locked_entries)):
+            return
+        editing_index = index
+        render_locked_entries()
+        page.update()
+
+    def lock_current_draft(update_ui: bool = True) -> bool:
+        nonlocal current_page_data, save_task, dirty, last_draft_snapshot
+        finish_editing_locked(update_ui=False)
+        if save_task is not None and not save_task.done():
+            save_task.cancel()
+        save_task = None
+        raw_draft = draft_field.value or ""
+        if not raw_draft.strip():
+            if dirty:
+                current_page_data = store.save_draft(current_date, "")
+                dirty = False
+            return False
+        current_page_data = store.commit_draft(current_date, raw_draft)
+        dirty = False
+        draft_field.value = ""
+        undo_stack.clear()
+        last_draft_snapshot = ""
+        status_text.value = "Saved"
+        if update_ui:
+            render_locked_entries()
+            update_editor_actions()
+            page.update()
+        return True
+
     async def debounced_save(target_date: str, text_snapshot: str) -> None:
-        nonlocal dirty
+        nonlocal dirty, current_page_data
         try:
             await asyncio.sleep(0.35)
-            store.save_text(target_date, text_snapshot)
+            saved = store.save_draft(target_date, text_snapshot)
             if target_date == current_date:
+                current_page_data = saved
                 dirty = False
                 status_text.value = "Saved"
                 page.update()
         except asyncio.CancelledError:
             return
 
-    def on_notes_change(_: object) -> None:
+    def schedule_draft_save() -> None:
         nonlocal save_task, dirty
         dirty = True
         status_text.value = "Saving..."
+        update_editor_actions()
         page.update()
         if save_task is not None and not save_task.done():
             save_task.cancel()
-        save_task = page.run_task(debounced_save, current_date, notes_field.value or "")
+        save_task = page.run_task(debounced_save, current_date, draft_field.value or "")
+
+    def on_notes_change(_: object) -> None:
+        nonlocal last_draft_snapshot
+        new_val = draft_field.value or ""
+        if new_val != last_draft_snapshot:
+            undo_stack.append(last_draft_snapshot)
+            if len(undo_stack) > MAX_UNDO_STEPS:
+                del undo_stack[:-MAX_UNDO_STEPS]
+            last_draft_snapshot = new_val
+        schedule_draft_save()
+
+    def handle_undo(_: object = None) -> None:
+        nonlocal last_draft_snapshot
+        if not undo_stack:
+            return
+        previous = undo_stack.pop()
+        last_draft_snapshot = previous
+        draft_field.value = previous
+        schedule_draft_save()
 
     def open_photo_preview(filename: str) -> None:
         photo_file = store.photo_path(current_date, filename)
@@ -130,6 +287,7 @@ def main(page: ft.Page) -> None:
             page.update()
 
         def handle_remove(_: object) -> None:
+            finish_editing_locked(update_ui=False)
             flush_pending_save()
             store.remove_photo(current_date, filename)
             close_preview()
@@ -196,16 +354,26 @@ def main(page: ft.Page) -> None:
         photos_label.value = f"Photos ({len(photos)})" if photos else "Photos"
         page.update()
 
-    def load_date(date_str: str) -> None:
-        nonlocal current_date, current_page_data, dirty
-        if date_str != current_date:
-            flush_pending_save()
-        current_date = store.validate_date(date_str)
+    def load_date(date_str: str, auto_lock_existing_draft: bool = False) -> None:
+        nonlocal current_date, current_page_data, dirty, editing_index, editing_field, last_draft_snapshot
+        target_date = store.validate_date(date_str)
+        if target_date != current_date:
+            if not lock_current_draft(update_ui=False):
+                flush_pending_save()
+        editing_index = None
+        editing_field = None
+        current_date = target_date
         current_page_data = store.load_page(current_date)
+        if auto_lock_existing_draft and current_page_data.draft_text.strip():
+            current_page_data = store.commit_draft(current_date)
         dirty = False
         date_text.value = _format_date_label(current_date)
-        notes_field.value = current_page_data.text
+        draft_field.value = current_page_data.draft_text
+        undo_stack.clear()
+        last_draft_snapshot = current_page_data.draft_text
         status_text.value = "Saved"
+        render_locked_entries()
+        update_editor_actions()
         update_today_chip()
         refresh_summary_badge()
         refresh_photos()
@@ -215,6 +383,7 @@ def main(page: ft.Page) -> None:
         load_date(target.isoformat())
 
     def open_date_picker(_: object) -> None:
+        finish_editing_locked()
         flush_pending_save()
 
         def handle_date_change(e: ft.ControlEvent) -> None:
@@ -234,6 +403,7 @@ def main(page: ft.Page) -> None:
         page.update()
 
     def open_settings_dialog(_: object = None) -> None:
+        finish_editing_locked()
         flush_pending_save()
         current = settings_store.load()
         selected_model = current.gemini_model or DEFAULT_GEMINI_MODEL
@@ -406,6 +576,7 @@ def main(page: ft.Page) -> None:
         page.update()
 
     def handle_open_summary(_: object = None) -> None:
+        finish_editing_locked()
         flush_pending_save()
         day_page = store.load_page(current_date)
         current_summary: DaySummary | None = store.load_summary(current_date)
@@ -590,6 +761,7 @@ def main(page: ft.Page) -> None:
             page.run_task(run_generation)
 
     async def handle_camera_click(_: object) -> None:
+        finish_editing_locked()
         flush_pending_save()
 
         def save_captured_photo(photo_bytes: bytes) -> None:
@@ -604,6 +776,7 @@ def main(page: ft.Page) -> None:
         )
 
     async def handle_pick_photos(_: object) -> None:
+        finish_editing_locked()
         flush_pending_save()
         try:
             picked_files = await file_picker.pick_files(
@@ -634,6 +807,7 @@ def main(page: ft.Page) -> None:
             show_message(f"Added {added} {noun}")
 
     def handle_open_pages(_: object) -> None:
+        finish_editing_locked()
         flush_pending_save()
         summaries = store.list_pages()
         today_str = datetime.date.today().isoformat()
@@ -804,7 +978,21 @@ def main(page: ft.Page) -> None:
         ),
     )
 
-    notes_field = ft.TextField(
+    locked_column = ft.Column(
+        spacing=6,
+        tight=True,
+        scroll=ft.ScrollMode.AUTO,
+        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+    )
+
+    locked_box = ft.Container(
+        visible=False,
+        max_height=220,
+        padding=ft.Padding.only(bottom=8),
+        content=locked_column,
+    )
+
+    draft_field = ft.TextField(
         value="",
         multiline=True,
         expand=True,
@@ -816,7 +1004,39 @@ def main(page: ft.Page) -> None:
         text_size=16,
         text_vertical_align=ft.VerticalAlignment.START,
         hint_text="Write what you did today...",
+        on_focus=lambda _: finish_editing_locked(),
         on_change=on_notes_change,
+    )
+
+    undo_btn = ft.IconButton(
+        icon=ft.Icons.UNDO,
+        icon_color=MUTED_COLOR,
+        icon_size=18,
+        width=32,
+        height=32,
+        padding=ft.Padding.all(4),
+        tooltip="Undo",
+        visible=False,
+        on_click=handle_undo,
+    )
+
+    lock_btn = ft.IconButton(
+        icon=ft.Icons.LOCK_OUTLINE,
+        icon_color=MUTED_COLOR,
+        icon_size=18,
+        width=32,
+        height=32,
+        padding=ft.Padding.all(4),
+        tooltip="Lock entry",
+        visible=False,
+        on_click=lambda _: lock_current_draft(),
+    )
+
+    editor_actions_row = ft.Row(
+        alignment=ft.MainAxisAlignment.END,
+        spacing=2,
+        visible=False,
+        controls=[undo_btn, lock_btn],
     )
 
     editor_box = ft.Container(
@@ -825,7 +1045,16 @@ def main(page: ft.Page) -> None:
         border_radius=14,
         border=ft.Border.all(1, BORDER_COLOR),
         padding=ft.Padding.symmetric(horizontal=14, vertical=10),
-        content=notes_field,
+        content=ft.Column(
+            expand=True,
+            spacing=0,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            controls=[
+                locked_box,
+                draft_field,
+                editor_actions_row,
+            ],
+        ),
     )
 
     photo_row = ft.Row(
@@ -910,7 +1139,13 @@ def main(page: ft.Page) -> None:
         )
     )
 
-    load_date(current_date)
+    def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent) -> None:
+        if e.state in _LOCK_LIFECYCLE_STATES:
+            lock_current_draft()
+
+    page.on_app_lifecycle_state_change = on_lifecycle_change
+
+    load_date(current_date, auto_lock_existing_draft=True)
 
 
 if __name__ == "__main__":

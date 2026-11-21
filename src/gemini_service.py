@@ -95,6 +95,33 @@ def _format_long_date(date_str: str) -> str:
     return f"{parsed.strftime('%A, %B')} {parsed.day}, {parsed.year} ({date_str})"
 
 
+def _entry_time_hint(created_at: str | None) -> str:
+    if not created_at:
+        return ""
+    try:
+        parsed = datetime.datetime.fromisoformat(created_at)
+    except ValueError:
+        return ""
+    return f"{parsed.hour:02d}:{parsed.minute:02d}"
+
+
+def _format_notes_for_prompt(day_page: DayPage) -> str:
+    if day_page.locked_entries:
+        parts: list[str] = []
+        for entry in day_page.locked_entries:
+            text = entry.text.strip()
+            if not text:
+                continue
+            hhmm = _entry_time_hint(entry.created_at)
+            parts.append(f"[{hhmm}] {text}" if hhmm else text)
+        draft = day_page.draft_text.strip()
+        if draft:
+            parts.append(draft)
+        if parts:
+            return "\n\n".join(parts)
+    return day_page.text.strip() or "(No typed notes — analyze the attached photos.)"
+
+
 def build_multimodal_input(
     day_page: DayPage,
     photo_paths: list[Path],
@@ -102,7 +129,7 @@ def build_multimodal_input(
     fitness_goal: str = "",
 ) -> list[dict[str, Any]]:
     """Build the Gemini Interactions API input blocks for a single day's log."""
-    notes = day_page.text.strip() or "(No typed notes — analyze the attached photos.)"
+    notes = _format_notes_for_prompt(day_page)
     goal_line = f"Fitness & Diet Goal: {fitness_goal.strip()}\n\n" if fitness_goal.strip() else ""
     blocks: list[dict[str, Any]] = [
         {

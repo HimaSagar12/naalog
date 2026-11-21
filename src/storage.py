@@ -123,11 +123,28 @@ class SettingsStore:
 
 
 @dataclass(slots=True)
+class NoteEntry:
+    text: str
+    created_at: str | None = None
+
+
+def _combine_notes(locked_entries: list[NoteEntry], draft_text: str) -> str:
+    if not locked_entries:
+        return draft_text
+    parts = [entry.text for entry in locked_entries if entry.text.strip()]
+    if draft_text.strip():
+        parts.append(draft_text.strip())
+    return "\n\n".join(parts)
+
+
+@dataclass(slots=True)
 class DayPage:
     date: str
     text: str = ""
     photos: list[str] = field(default_factory=list)
     updated_at: str | None = None
+    locked_entries: list[NoteEntry] = field(default_factory=list)
+    draft_text: str = ""
 
 
 @dataclass(slots=True)
@@ -230,30 +247,93 @@ class PageStore:
         valid_date = self.validate_date(date_str)
         json_path = self.page_dir(valid_date) / "page.json"
         if not json_path.is_file():
-            return DayPage(date=valid_date, text="", photos=[], updated_at=None)
+            return DayPage(
+                date=valid_date,
+                text="",
+                photos=[],
+                updated_at=None,
+                locked_entries=[],
+                draft_text="",
+            )
 
         data = json.loads(json_path.read_text(encoding="utf-8"))
-        text = data.get("text", "")
-        if not isinstance(text, str):
-            text = ""
         photos = self._existing_photos(valid_date, data.get("photos", []))
         updated_at = data.get("updated_at")
         if not isinstance(updated_at, str):
             updated_at = None
-        return DayPage(date=valid_date, text=text, photos=photos, updated_at=updated_at)
 
-    def _save_page_state(self, valid_date: str, text: str, photos: list[str]) -> DayPage:
+        if "locked_entries" in data and isinstance(data["locked_entries"], list):
+            locked_entries: list[NoteEntry] = []
+            for item in data["locked_entries"]:
+                if not isinstance(item, dict):
+                    continue
+                entry_text = item.get("text", "")
+                if not isinstance(entry_text, str) or not entry_text.strip():
+                    continue
+                created_at = item.get("created_at")
+                if not isinstance(created_at, str):
+                    created_at = None
+                locked_entries.append(NoteEntry(text=entry_text.strip(), created_at=created_at))
+            draft_text = data.get("draft_text", "")
+            if not isinstance(draft_text, str):
+                draft_text = ""
+            combined_text = _combine_notes(locked_entries, draft_text)
+        else:
+            raw_text = data.get("text", "")
+            if not isinstance(raw_text, str):
+                raw_text = ""
+            if raw_text.strip():
+                locked_entries = [NoteEntry(text=raw_text.strip(), created_at=updated_at)]
+            else:
+                locked_entries = []
+            draft_text = ""
+            combined_text = raw_text
+
+        return DayPage(
+            date=valid_date,
+            text=combined_text,
+            photos=photos,
+            updated_at=updated_at,
+            locked_entries=locked_entries,
+            draft_text=draft_text,
+        )
+
+    def _save_page_state(
+        self,
+        valid_date: str,
+        locked_entries: list[NoteEntry],
+        draft_text: str,
+        photos: list[str],
+    ) -> DayPage:
         pdir = self.page_dir(valid_date)
+        cleaned_entries = [
+            NoteEntry(text=entry.text.strip(), created_at=entry.created_at)
+            for entry in locked_entries
+            if entry.text.strip()
+        ]
+        combined_text = _combine_notes(cleaned_entries, draft_text)
         has_summary = self.summary_json_path(valid_date).is_file()
-        if text.strip() == "" and not photos and not has_summary:
+        if not cleaned_entries and draft_text.strip() == "" and not photos and not has_summary:
             if pdir.exists():
                 shutil.rmtree(pdir)
-            return DayPage(date=valid_date, text="", photos=[], updated_at=None)
+            return DayPage(
+                date=valid_date,
+                text="",
+                photos=[],
+                updated_at=None,
+                locked_entries=[],
+                draft_text="",
+            )
 
         updated_at = _now_iso()
         payload = {
             "date": valid_date,
-            "text": text,
+            "text": combined_text,
+            "locked_entries": [
+                {"text": entry.text, "created_at": entry.created_at}
+                for entry in cleaned_entries
+            ],
+            "draft_text": draft_text,
             "photos": list(photos),
             "updated_at": updated_at,
         }
@@ -261,17 +341,51 @@ class PageStore:
             pdir / "page.json",
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         )
-        _atomic_write_text(pdir / "notes.txt", text)
+        _atomic_write_text(pdir / "notes.txt", combined_text)
         return DayPage(
             date=valid_date,
-            text=text,
+            text=combined_text,
             photos=list(photos),
             updated_at=updated_at,
+            locked_entries=cleaned_entries,
+            draft_text=draft_text,
         )
 
-    def save_text(self, date_str: str, text: str) -> DayPage:
+    def save_notes_state(
+        self,
+        date_str: str,
+        locked_entries: list[NoteEntry],
+        draft_text: str,
+    ) -> DayPage:
         page = self.load_page(date_str)
-        return self._save_page_state(page.date, text, page.photos)
+        return self._save_page_state(page.date, locked_entries, draft_text, page.photos)
+
+    def save_draft(self, date_str: str, draft_text: str) -> DayPage:
+        page = self.load_page(date_str)
+        return self._save_page_state(page.date, page.locked_entries, draft_text, page.photos)
+
+    def commit_draft(self, date_str: str, draft_text: str | None = None) -> DayPage:
+        page = self.load_page(date_str)
+        raw_draft = page.draft_text if draft_text is None else draft_text
+        if not raw_draft.strip():
+            return self._save_page_state(page.date, page.locked_entries, "", page.photos)
+        new_entry = NoteEntry(text=raw_draft.strip(), created_at=_now_iso())
+        return self._save_page_state(page.date, [*page.locked_entries, new_entry], "", page.photos)
+
+    def update_locked_entry(self, date_str: str, index: int, new_text: str) -> DayPage:
+        page = self.load_page(date_str)
+        entries = list(page.locked_entries)
+        if not (0 <= index < len(entries)):
+            raise IndexError(f"Locked entry index {index} out of range for {page.date}")
+        cleaned = new_text.strip()
+        if cleaned:
+            entries[index] = NoteEntry(text=cleaned, created_at=entries[index].created_at)
+        else:
+            entries.pop(index)
+        return self._save_page_state(page.date, entries, page.draft_text, page.photos)
+
+    def save_text(self, date_str: str, text: str) -> DayPage:
+        return self.save_notes_state(date_str, [], text)
 
     def add_photo_file(self, date_str: str, source_path: str | Path) -> str:
         valid_date = self.validate_date(date_str)
@@ -293,7 +407,7 @@ class PageStore:
 
         page = self.load_page(valid_date)
         photos = [*page.photos, filename]
-        self._save_page_state(valid_date, page.text, photos)
+        self._save_page_state(valid_date, page.locked_entries, page.draft_text, photos)
         return filename
 
     def add_photo_bytes(self, date_str: str, data: bytes, ext: str = ".jpg") -> str:
@@ -304,7 +418,7 @@ class PageStore:
 
         page = self.load_page(valid_date)
         photos = [*page.photos, filename]
-        self._save_page_state(valid_date, page.text, photos)
+        self._save_page_state(valid_date, page.locked_entries, page.draft_text, photos)
         return filename
 
     def remove_photo(self, date_str: str, filename: str) -> DayPage:
@@ -315,7 +429,7 @@ class PageStore:
 
         page = self.load_page(valid_date)
         remaining = [item for item in page.photos if item != filename]
-        return self._save_page_state(valid_date, page.text, remaining)
+        return self._save_page_state(valid_date, page.locked_entries, page.draft_text, remaining)
 
     def load_summary(self, date_str: str) -> DaySummary | None:
         valid_date = self.validate_date(date_str)

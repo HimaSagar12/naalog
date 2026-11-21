@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from storage import AppSettings, PageStore, SettingsStore, resolve_data_dir
+from storage import AppSettings, NoteEntry, PageStore, SettingsStore, resolve_data_dir
 
 
 class PageStoreTests(unittest.TestCase):
@@ -179,6 +180,74 @@ class PageStoreTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": ""}, clear=False):
             resolved = resolve_data_dir()
             self.assertEqual(resolved.name, "local_data")
+
+    def test_commit_draft_update_locked_entry_and_legacy_migration(self) -> None:
+        date_str = "2026-11-21"
+        p1 = self.store.commit_draft(date_str, "Breakfast: 3 eggs")
+        self.assertEqual(len(p1.locked_entries), 1)
+        self.assertEqual(p1.locked_entries[0].text, "Breakfast: 3 eggs")
+        self.assertIsNotNone(p1.locked_entries[0].created_at)
+        self.assertEqual(p1.draft_text, "")
+        self.assertEqual(p1.text, "Breakfast: 3 eggs")
+
+        p2 = self.store.commit_draft(date_str, "Lunch: paneer bowl")
+        self.assertEqual([e.text for e in p2.locked_entries], ["Breakfast: 3 eggs", "Lunch: paneer bowl"])
+        self.assertEqual(p2.text, "Breakfast: 3 eggs\n\nLunch: paneer bowl")
+
+        p3 = self.store.save_draft(date_str, "Snacks: apple")
+        self.assertEqual([e.text for e in p3.locked_entries], ["Breakfast: 3 eggs", "Lunch: paneer bowl"])
+        self.assertEqual(p3.draft_text, "Snacks: apple")
+        self.assertEqual(p3.text, "Breakfast: 3 eggs\n\nLunch: paneer bowl\n\nSnacks: apple")
+
+        # Photo add/remove preserves both locked_entries and draft_text
+        fname = self.store.add_photo_bytes(date_str, b"img-data", ext=".jpg")
+        after_add = self.store.load_page(date_str)
+        self.assertEqual(after_add.photos, [fname])
+        self.assertEqual(len(after_add.locked_entries), 2)
+        self.assertEqual(after_add.draft_text, "Snacks: apple")
+
+        after_remove = self.store.remove_photo(date_str, fname)
+        self.assertEqual(after_remove.photos, [])
+        self.assertEqual(len(after_remove.locked_entries), 2)
+        self.assertEqual(after_remove.draft_text, "Snacks: apple")
+
+        # Update locked entry preserves created_at and draft_text
+        original_ts = after_remove.locked_entries[1].created_at
+        updated = self.store.update_locked_entry(date_str, 1, "Lunch: dal + paneer")
+        self.assertEqual(updated.locked_entries[1].text, "Lunch: dal + paneer")
+        self.assertEqual(updated.locked_entries[1].created_at, original_ts)
+        self.assertEqual(updated.draft_text, "Snacks: apple")
+
+        # Empty update removes only that locked block
+        removed = self.store.update_locked_entry(date_str, 0, "   ")
+        self.assertEqual([e.text for e in removed.locked_entries], ["Lunch: dal + paneer"])
+        self.assertEqual(removed.draft_text, "Snacks: apple")
+
+        with self.assertRaises(IndexError):
+            self.store.update_locked_entry(date_str, 5, "Nope")
+
+        # Legacy v0.2.x page.json without locked_entries migrates on load
+        legacy_date = "2026-11-16"
+        legacy_dir = self.store.page_dir(legacy_date)
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "page.json").write_text(
+            json.dumps(
+                {
+                    "date": legacy_date,
+                    "text": "Legacy dinner notes",
+                    "photos": [],
+                    "updated_at": "2026-11-16T21:15:00+05:30",
+                }
+            ),
+            encoding="utf-8",
+        )
+        migrated = self.store.load_page(legacy_date)
+        self.assertEqual(migrated.text, "Legacy dinner notes")
+        self.assertEqual(
+            migrated.locked_entries,
+            [NoteEntry(text="Legacy dinner notes", created_at="2026-11-16T21:15:00+05:30")],
+        )
+        self.assertEqual(migrated.draft_text, "")
 
 
 if __name__ == "__main__":
