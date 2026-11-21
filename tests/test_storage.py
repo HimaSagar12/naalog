@@ -146,7 +146,7 @@ class PageStoreTests(unittest.TestCase):
         self.assertEqual(defaults.gemini_api_key, "")
         self.assertEqual(defaults.gemini_model, "gemini-3.5-flash-lite")
         self.assertEqual(defaults.smtp_port, 465)
-        self.assertFalse(defaults.attach_photos_to_email)
+        self.assertTrue(defaults.attach_photos_to_email)
 
         updated = AppSettings(
             gemini_api_key="test-key",
@@ -156,7 +156,7 @@ class PageStoreTests(unittest.TestCase):
             smtp_username="me@example.com",
             smtp_password="app-password",
             recipient_email="dest@example.com",
-            attach_photos_to_email=True,
+            attach_photos_to_email=False,
         )
         settings_store.save(updated)
         reloaded = settings_store.load()

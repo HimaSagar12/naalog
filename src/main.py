@@ -316,7 +316,7 @@ def main(page: ft.Page) -> None:
             text_size=14,
         )
         attach_photos_cb = ft.Checkbox(
-            label="Attach photos to email",
+            label="Embed photos in HTML email",
             value=current.attach_photos_to_email,
             active_color=ACCENT_COLOR,
         )

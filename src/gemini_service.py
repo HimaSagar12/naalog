@@ -67,6 +67,9 @@ def _photo_time_hint(filename: str) -> str:
     return ""
 
 
+photo_time_hint = _photo_time_hint
+
+
 def _guess_mime_type(path: Path) -> str:
     return _MIME_BY_SUFFIX.get(path.suffix.lower(), "image/jpeg")
 
@@ -188,14 +191,33 @@ def extract_title(markdown_text: str) -> str:
 
 def _format_inline_md(text: str) -> str:
     escaped = html.escape(text, quote=True)
-    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    escaped = re.sub(
+        r"`([^`]+)`",
+        r'<code style="background:#f1f4f8;padding:1px 5px;border-radius:4px;font-size:90%;">\1</code>',
+        escaped,
+    )
     escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
     escaped = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", escaped)
     return escaped
 
 
-def render_summary_html(date_str: str, title: str, markdown_text: str) -> str:
-    """Render a summary's Markdown into a clean standalone HTML page/email body."""
+def render_summary_html(
+    date_str: str,
+    title: str,
+    markdown_text: str,
+    photo_embeds: list[tuple[str, str]] | None = None,
+) -> str:
+    """Render a summary's Markdown into an inline-styled HTML page/email body."""
+    h1_style = "font-size:22px;margin:0 0 16px 0;color:#161b22;line-height:1.3;"
+    h2_style = (
+        "font-size:16px;margin:20px 0 8px 0;color:#2d5a4c;"
+        "border-bottom:1px solid #edf0f4;padding-bottom:4px;"
+    )
+    h3_style = "font-size:14px;margin:14px 0 6px 0;color:#364152;"
+    ul_style = "margin:6px 0 12px 0;padding-left:20px;"
+    li_style = "margin:4px 0;"
+    p_style = "margin:8px 0;"
+
     body_parts: list[str] = []
     in_list = False
     paragraph_lines: list[str] = []
@@ -203,7 +225,7 @@ def render_summary_html(date_str: str, title: str, markdown_text: str) -> str:
     def _flush_paragraph() -> None:
         if paragraph_lines:
             joined = " ".join(paragraph_lines)
-            body_parts.append(f"<p>{_format_inline_md(joined)}</p>")
+            body_parts.append(f'<p style="{p_style}">{_format_inline_md(joined)}</p>')
             paragraph_lines.clear()
 
     def _close_list() -> None:
@@ -221,21 +243,21 @@ def render_summary_html(date_str: str, title: str, markdown_text: str) -> str:
         if line.startswith("### "):
             _flush_paragraph()
             _close_list()
-            body_parts.append(f"<h3>{_format_inline_md(line[4:].strip())}</h3>")
+            body_parts.append(f'<h3 style="{h3_style}">{_format_inline_md(line[4:].strip())}</h3>')
         elif line.startswith("## "):
             _flush_paragraph()
             _close_list()
-            body_parts.append(f"<h2>{_format_inline_md(line[3:].strip())}</h2>")
+            body_parts.append(f'<h2 style="{h2_style}">{_format_inline_md(line[3:].strip())}</h2>')
         elif line.startswith("# "):
             _flush_paragraph()
             _close_list()
-            body_parts.append(f"<h1>{_format_inline_md(line[2:].strip())}</h1>")
+            body_parts.append(f'<h1 style="{h1_style}">{_format_inline_md(line[2:].strip())}</h1>')
         elif line.startswith("- ") or line.startswith("* "):
             _flush_paragraph()
             if not in_list:
-                body_parts.append("<ul>")
+                body_parts.append(f'<ul style="{ul_style}">')
                 in_list = True
-            body_parts.append(f"<li>{_format_inline_md(line[2:].strip())}</li>")
+            body_parts.append(f'<li style="{li_style}">{_format_inline_md(line[2:].strip())}</li>')
         else:
             _close_list()
             paragraph_lines.append(line)
@@ -243,9 +265,23 @@ def render_summary_html(date_str: str, title: str, markdown_text: str) -> str:
     _flush_paragraph()
     _close_list()
 
+    if photo_embeds:
+        body_parts.append(f'<h2 style="{h2_style}">Photos</h2>')
+        for cid_bare, caption in photo_embeds:
+            safe_cid = html.escape(cid_bare, quote=True)
+            safe_caption = html.escape(caption, quote=True)
+            body_parts.append(
+                '<div style="margin:12px 0;">'
+                f'<img src="cid:{safe_cid}" alt="{safe_caption}" '
+                'style="display:block;width:100%;max-width:560px;height:auto;'
+                'border-radius:10px;border:1px solid #e2e6ec;">'
+                f'<div style="font-size:12px;color:#647082;margin-top:4px;">{safe_caption}</div>'
+                "</div>"
+            )
+
     safe_title = html.escape(title, quote=True)
     safe_date = html.escape(date_str, quote=True)
-    content_html = "\n    ".join(body_parts)
+    content_html = "\n      ".join(body_parts)
 
     return (
         "<!DOCTYPE html>\n"
@@ -254,25 +290,16 @@ def render_summary_html(date_str: str, title: str, markdown_text: str) -> str:
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
         f"  <title>{safe_date} — {safe_title}</title>\n"
-        "  <style>\n"
-        "    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; "
-        "background: #f5f7f9; color: #1f242d; margin: 0; padding: 20px; line-height: 1.55; }\n"
-        "    .card { max-width: 640px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e6ec; "
-        "border-radius: 12px; padding: 24px; }\n"
-        "    .date { font-size: 13px; color: #647082; margin-bottom: 6px; }\n"
-        "    h1 { font-size: 22px; margin: 0 0 16px 0; color: #161b22; }\n"
-        "    h2 { font-size: 16px; margin: 20px 0 8px 0; color: #2d5a4c; border-bottom: 1px solid #edf0f4; padding-bottom: 4px; }\n"
-        "    h3 { font-size: 14px; margin: 14px 0 6px 0; color: #364152; }\n"
-        "    ul { margin: 6px 0 12px 0; padding-left: 20px; }\n"
-        "    li { margin: 4px 0; }\n"
-        "    p { margin: 8px 0; }\n"
-        "    code { background: #f1f4f8; padding: 1px 5px; border-radius: 4px; font-size: 90%; }\n"
-        "  </style>\n"
         "</head>\n"
-        "<body>\n"
-        '  <div class="card">\n'
-        f'    <div class="date">{safe_date}</div>\n'
-        f"    {content_html}\n"
+        '<body style="margin:0;padding:0;background:#f5f7f9;color:#1f242d;'
+        "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
+        'line-height:1.55;">\n'
+        '  <div style="background:#f5f7f9;padding:20px;">\n'
+        '    <div style="max-width:640px;margin:0 auto;background:#ffffff;'
+        'border:1px solid #e2e6ec;border-radius:12px;padding:24px;">\n'
+        f'      <div style="font-size:13px;color:#647082;margin-bottom:6px;">{safe_date}</div>\n'
+        f"      {content_html}\n"
+        "    </div>\n"
         "  </div>\n"
         "</body>\n"
         "</html>\n"

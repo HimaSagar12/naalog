@@ -4,8 +4,10 @@ import asyncio
 import mimetypes
 import smtplib
 from email.message import EmailMessage
+from email.utils import make_msgid
 from pathlib import Path
 
+from gemini_service import photo_time_hint, render_summary_html
 from storage import AppSettings, DaySummary
 
 MAX_TOTAL_ATTACHMENT_BYTES = 18 * 1024 * 1024
@@ -15,15 +17,22 @@ class MailError(Exception):
     """Raised when sending the daily summary email fails."""
 
 
+def _normalize_password(host: str, password: str) -> str:
+    clean = password.strip()
+    if host.lower() == "smtp.gmail.com":
+        return clean.replace(" ", "")
+    return clean
+
+
 def build_summary_email(
     settings: AppSettings,
     summary: DaySummary,
     photo_paths: list[Path] | None = None,
 ) -> EmailMessage:
-    """Build a multipart plain-text + HTML email for a generated DaySummary."""
+    """Build an embedded HTML email with optional inline CID photos (no attachments)."""
     host = settings.smtp_host.strip()
     username = settings.smtp_username.strip()
-    password = settings.smtp_password.strip()
+    password = _normalize_password(host, settings.smtp_password)
     recipient = settings.recipient_email.strip() or username
 
     if not host:
@@ -33,15 +42,12 @@ def build_summary_email(
     if not (1 <= int(settings.smtp_port) <= 65535):
         raise MailError("Invalid SMTP port in Settings.")
 
-    msg = EmailMessage()
-    msg["From"] = username
-    msg["To"] = recipient
-    msg["Subject"] = f"Daily Log — {summary.date}: {summary.title}"
-    msg.set_content(summary.markdown)
-    msg.add_alternative(summary.html, subtype="html")
+    photo_embeds: list[tuple[str, str]] = []
+    inline_parts: list[tuple[bytes, str, str, str, str]] = []
 
     if settings.attach_photos_to_email and photo_paths:
         total_bytes = 0
+        idx = 0
         for path in photo_paths:
             if not path.is_file():
                 continue
@@ -49,14 +55,42 @@ def build_summary_email(
             if total_bytes + len(raw) > MAX_TOTAL_ATTACHMENT_BYTES:
                 break
             total_bytes += len(raw)
+            idx += 1
+            cid_header = make_msgid(domain="dailylog.local")
+            cid_bare = cid_header[1:-1]
+            hint = photo_time_hint(path.name)
+            caption = f"Photo {idx} · {hint}" if hint else f"Photo {idx}"
             mime, _ = mimetypes.guess_type(str(path))
             maintype, subtype = (mime or "image/jpeg").split("/", 1)
-            msg.add_attachment(
-                raw,
-                maintype=maintype,
-                subtype=subtype,
-                filename=path.name,
-            )
+            photo_embeds.append((cid_bare, caption))
+            inline_parts.append((raw, maintype, subtype, cid_header, path.name))
+
+    email_html = render_summary_html(
+        summary.date,
+        summary.title,
+        summary.markdown,
+        photo_embeds=photo_embeds or None,
+    )
+
+    msg = EmailMessage()
+    msg["From"] = username
+    msg["To"] = recipient
+    msg["Subject"] = f"Daily Log — {summary.date}: {summary.title}"
+    msg.set_content(summary.markdown)
+    msg.add_alternative(email_html, subtype="html")
+
+    if inline_parts:
+        html_part = msg.get_body(preferencelist=("html",))
+        if html_part is not None:
+            for raw, maintype, subtype, cid_header, filename in inline_parts:
+                html_part.add_related(
+                    raw,
+                    maintype=maintype,
+                    subtype=subtype,
+                    cid=cid_header,
+                    filename=filename,
+                    disposition="inline",
+                )
 
     return msg
 
@@ -88,12 +122,14 @@ async def send_summary_email(
     photo_paths: list[Path] | None = None,
 ) -> None:
     """Send the daily summary email asynchronously off the UI event loop."""
+    host = settings.smtp_host.strip()
+    password = _normalize_password(host, settings.smtp_password)
     msg = build_summary_email(settings, summary, photo_paths=photo_paths)
     await asyncio.to_thread(
         _send_blocking,
-        settings.smtp_host.strip(),
+        host,
         int(settings.smtp_port),
         settings.smtp_username.strip(),
-        settings.smtp_password.strip(),
+        password,
         msg,
     )

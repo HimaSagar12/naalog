@@ -68,7 +68,7 @@ class AppSettings:
     smtp_username: str = ""
     smtp_password: str = ""
     recipient_email: str = ""
-    attach_photos_to_email: bool = False
+    attach_photos_to_email: bool = True
 
 
 class SettingsStore:
@@ -100,7 +100,7 @@ class SettingsStore:
         except (TypeError, ValueError):
             smtp_port = 465
 
-        attach = raw.get("attach_photos_to_email", False)
+        attach = raw.get("attach_photos_to_email", True)
         return AppSettings(
             gemini_api_key=_str("gemini_api_key", ""),
             gemini_model=_str("gemini_model", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL,

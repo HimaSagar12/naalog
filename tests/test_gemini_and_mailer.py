@@ -56,12 +56,16 @@ class GeminiServiceTests(unittest.TestCase):
             "2026-11-21",
             "Run <script>alert(1)</script>",
             "# Run <script>\n\n- **5 km** *easy* `zone 2`",
+            photo_embeds=[("cid-1@dailylog.local", "Photo 1 · 08:30")],
         )
         self.assertIn("&lt;script&gt;", html_doc)
         self.assertNotIn("<script>alert(1)</script>", html_doc)
         self.assertIn("<strong>5 km</strong>", html_doc)
         self.assertIn("<em>easy</em>", html_doc)
-        self.assertIn("<code>zone 2</code>", html_doc)
+        self.assertIn("<code style=", html_doc)
+        self.assertIn("<h1 style=", html_doc)
+        self.assertIn('src="cid:cid-1@dailylog.local"', html_doc)
+        self.assertIn("Photo 1 · 08:30", html_doc)
 
     def test_summarize_day_happy_path(self) -> None:
         img = self.root / "20261121_120000_aaaaaa.jpg"
@@ -103,7 +107,8 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertEqual(res.title, "Push Day")
         self.assertEqual(res.model, "gemini-3.5-flash-lite")
         self.assertIn("Bench press", res.markdown)
-        self.assertIn("<h1>Push Day</h1>", res.html)
+        self.assertIn("Push Day</h1>", res.html)
+        self.assertIn("<h1 style=", res.html)
         self.assertFalse(captured_bodies[0]["store"])
 
     def test_summarize_day_retries_503_and_falls_back_on_404(self) -> None:
@@ -175,8 +180,8 @@ class MailerTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_build_summary_email_with_and_without_attachments(self) -> None:
-        photo = self.root / "run.jpg"
+    def test_build_summary_email_embeds_inline_html_and_cid_photos_without_attachments(self) -> None:
+        photo = self.root / "20261121_071500_run.jpg"
         photo.write_bytes(b"jpeg-bytes")
 
         settings_plain = AppSettings(
@@ -190,21 +195,34 @@ class MailerTests(unittest.TestCase):
         msg_plain = mailer.build_summary_email(settings_plain, self.summary, [photo])
         self.assertEqual(msg_plain["To"], "me@gmail.com")
         self.assertEqual(msg_plain["Subject"], "Daily Log — 2026-11-21: Easy 5K")
+        self.assertEqual(msg_plain.get_content_type(), "multipart/alternative")
         self.assertEqual(list(msg_plain.iter_attachments()), [])
 
         settings_with_photo = AppSettings(
             smtp_host="smtp.gmail.com",
             smtp_port=587,
             smtp_username="me@gmail.com",
-            smtp_password="app-password",
+            smtp_password="abcd efgh ijkl mnop",
             recipient_email="dest@gmail.com",
             attach_photos_to_email=True,
         )
-        msg_att = mailer.build_summary_email(settings_with_photo, self.summary, [photo])
-        self.assertEqual(msg_att["To"], "dest@gmail.com")
-        attachments = list(msg_att.iter_attachments())
-        self.assertEqual(len(attachments), 1)
-        self.assertEqual(attachments[0].get_filename(), "run.jpg")
+        msg_embedded = mailer.build_summary_email(settings_with_photo, self.summary, [photo])
+        self.assertEqual(msg_embedded["To"], "dest@gmail.com")
+        self.assertEqual(msg_embedded.get_content_type(), "multipart/alternative")
+        self.assertEqual(list(msg_embedded.iter_attachments()), [])
+
+        html_part = msg_embedded.get_body(preferencelist=("html",))
+        self.assertIsNotNone(html_part)
+        assert html_part is not None
+        html_body = html_part.get_content()
+
+        image_parts = [p for p in msg_embedded.walk() if p.get_content_maintype() == "image"]
+        self.assertEqual(len(image_parts), 1)
+        self.assertEqual(image_parts[0].get_content_disposition(), "inline")
+        cid = image_parts[0]["Content-ID"]
+        self.assertIsNotNone(cid)
+        self.assertIn(f'src="cid:{cid[1:-1]}"', html_body)
+        self.assertIn("Photo 1 · 07:15", html_body)
 
     def test_send_summary_email_uses_ssl_and_starttls_and_validates_creds(self) -> None:
         with self.assertRaises(mailer.MailError):
@@ -214,12 +232,12 @@ class MailerTests(unittest.TestCase):
             smtp_host="smtp.gmail.com",
             smtp_port=465,
             smtp_username="me@gmail.com",
-            smtp_password="secret",
+            smtp_password="abcd efgh ijkl mnop",
         )
         with mock.patch("smtplib.SMTP_SSL") as ssl_cls:
             asyncio.run(mailer.send_summary_email(ssl_settings, self.summary))
             server = ssl_cls.return_value.__enter__.return_value
-            server.login.assert_called_once_with("me@gmail.com", "secret")
+            server.login.assert_called_once_with("me@gmail.com", "abcdefghijklmnop")
             server.send_message.assert_called_once()
 
         tls_settings = AppSettings(
