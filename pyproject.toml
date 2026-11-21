@@ -1,6 +1,6 @@
 [project]
 name = "fitness-log"
-version = "0.3.0"
+version = "0.3.1"
 description = "Simple daily text and photo log app built with Flet"
 readme = "README.md"
 requires-python = ">=3.10"

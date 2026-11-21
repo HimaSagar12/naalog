@@ -119,11 +119,13 @@ def main(page: ft.Page) -> None:
                     max_lines=6,
                     autofocus=True,
                     expand=True,
+                    dense=True,
+                    content_padding=ft.Padding.symmetric(horizontal=0, vertical=2),
                     border=ft.NoInputBorder(),
                     bgcolor=ft.Colors.TRANSPARENT,
                     color=TEXT_COLOR,
                     cursor_color=ACCENT_COLOR,
-                    text_size=15,
+                    text_size=16,
                 )
                 editing_field = inline_field
                 done_btn = ft.IconButton(
@@ -159,7 +161,7 @@ def main(page: ft.Page) -> None:
                             padding=ft.Padding.symmetric(horizontal=10, vertical=8),
                             content=ft.Text(
                                 entry.text,
-                                size=15,
+                                size=16,
                                 color=LOCKED_TEXT,
                                 selectable=False,
                             ),
@@ -167,7 +169,7 @@ def main(page: ft.Page) -> None:
                     )
                 )
         locked_column.controls = controls
-        locked_box.visible = len(controls) > 0
+        locked_column.visible = len(controls) > 0
 
     def flush_pending_save() -> None:
         nonlocal save_task, dirty, current_page_data
@@ -981,31 +983,45 @@ def main(page: ft.Page) -> None:
     locked_column = ft.Column(
         spacing=6,
         tight=True,
-        scroll=ft.ScrollMode.AUTO,
-        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-    )
-
-    locked_box = ft.Container(
         visible=False,
-        max_height=220,
-        padding=ft.Padding.only(bottom=8),
-        content=locked_column,
+        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
     )
 
     draft_field = ft.TextField(
         value="",
         multiline=True,
+        min_lines=12,
+        max_lines=None,
         expand=True,
-        fit_parent_size=True,
         border=ft.NoInputBorder(),
         bgcolor=ft.Colors.TRANSPARENT,
         color=TEXT_COLOR,
         cursor_color=ACCENT_COLOR,
         text_size=16,
+        dense=True,
+        content_padding=ft.Padding.symmetric(horizontal=10, vertical=4),
         text_vertical_align=ft.VerticalAlignment.START,
         hint_text="Write what you did today...",
+        hint_style=ft.TextStyle(color=MUTED_COLOR),
         on_focus=lambda _: finish_editing_locked(),
         on_change=on_notes_change,
+    )
+
+    draft_row = ft.Row(
+        spacing=0,
+        vertical_alignment=ft.CrossAxisAlignment.START,
+        controls=[draft_field],
+    )
+
+    editor_scroll = ft.Column(
+        expand=True,
+        spacing=6,
+        scroll=ft.ScrollMode.AUTO,
+        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        controls=[
+            locked_column,
+            draft_row,
+        ],
     )
 
     undo_btn = ft.IconButton(
@@ -1050,8 +1066,7 @@ def main(page: ft.Page) -> None:
             spacing=0,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             controls=[
-                locked_box,
-                draft_field,
+                editor_scroll,
                 editor_actions_row,
             ],
         ),

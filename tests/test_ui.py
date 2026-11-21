@@ -108,7 +108,9 @@ class UISmokeTests(unittest.TestCase):
             notes_field = text_fields[0]
             self.assertTrue(notes_field.multiline)
             self.assertTrue(notes_field.expand)
-            self.assertTrue(notes_field.fit_parent_size)
+            self.assertFalse(notes_field.fit_parent_size)
+            self.assertEqual(notes_field.min_lines, 12)
+            self.assertIsNone(notes_field.max_lines)
 
             pages_btn = _find_bar_button(all_controls, "Pages")
             photos_btn = _find_bar_button(all_controls, "Photos")
@@ -286,9 +288,13 @@ class UISmokeTests(unittest.TestCase):
             )
             self.assertEqual(draft_field.value, "")
             controls = walk_all(fake_page)
-            locked_col = next(
-                c for c in controls if isinstance(c, ft.Column) and c.tight and c.scroll == ft.ScrollMode.AUTO
+            scroll_col = next(
+                c
+                for c in controls
+                if isinstance(c, ft.Column) and c.expand and c.scroll == ft.ScrollMode.AUTO
             )
+            self.assertIsNotNone(scroll_col)
+            locked_col = next(c for c in controls if isinstance(c, ft.Column) and c.tight and c.scroll is None)
             detectors = list(locked_col.controls)
             self.assertEqual([d.content.content.value for d in detectors], ["10:00 Oats", "13:00 Lunch"])
 
@@ -329,9 +335,7 @@ class UISmokeTests(unittest.TestCase):
             restarted_draft = next(c for c in restarted_controls if isinstance(c, ft.TextField))
             self.assertEqual(restarted_draft.value, "")
             restarted_col = next(
-                c
-                for c in restarted_controls
-                if isinstance(c, ft.Column) and c.tight and c.scroll == ft.ScrollMode.AUTO
+                c for c in restarted_controls if isinstance(c, ft.Column) and c.tight and c.scroll is None
             )
             self.assertEqual(
                 [d.content.content.value for d in restarted_col.controls],
