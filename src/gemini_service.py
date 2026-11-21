@@ -32,7 +32,11 @@ FREE_FALLBACK_MODELS: tuple[str, ...] = (
 MAX_INLINE_BYTES = 14 * 1024 * 1024
 
 _PHOTO_TS_RE = re.compile(r"^\d{8}_(\d{2})(\d{2})\d{2}_")
+_REPORT_DATE_RE = re.compile(r"^DATE:\s*(\d{4}-\d{2}-\d{2})\s*$", re.IGNORECASE)
 _MIME_BY_SUFFIX = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".md": "text/plain",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".png": "image/png",
@@ -51,7 +55,7 @@ How to interpret inputs & avoid common mistakes:
 - For Indian and home-cooked dishes, estimate conservatively: weighed bone-in curries include ~20-25% bone and ~30-40% gravy/oil (for example, 350g bone-in chicken curry yields roughly ~120-160g edible meat, not 350g boneless breast). Mark estimated values with `~`.
 - Arithmetic must match: calculate every meal row in `## Diet & Meals` first, sum those exact row numbers for `Est. Daily Totals`, and repeat those exact same totals in `## Quick Snapshot`.
 - Strict zero-hallucination rule: omit `Energy / Recovery` completely unless sleep, mood, energy, or soreness was actually logged; never call tea, coffee, or soda/Diet Coke "adequate hydration".
-- Energy balance & severe calorie deficit check: evaluate intake primarily against `User Profile & Daily Targets` / maintenance TDEE if provided—never treat a smartwatch total-burn number as complete 24h TDEE (watches miss unworn hours or partial-day screenshots). Explicitly flag severe calorie deficits or steep under-eating (>750 kcal below maintenance, well under the user's target/floor, or very low full-day calories for their body stats) with calm notes on muscle preservation, energy, and recovery—do not suggest extra cardio or cutting more calories on a severely under-eaten day.
+- Energy balance & severe calorie deficit check: evaluate intake primarily against `User Profile & Daily Targets` / maintenance TDEE and `Body Checkup & Lab Reports History` if provided—never treat a smartwatch total-burn number as complete 24h TDEE (watches miss unworn hours or partial-day screenshots). Explicitly flag severe calorie deficits or steep under-eating (>750 kcal below maintenance, well under the user's target/floor, or very low full-day calories for their body stats) with calm notes on muscle preservation, energy, and recovery—do not suggest extra cardio or cutting more calories on a severely under-eaten day.
 
 Output format (clean Markdown, omitting any section with no logged data):
 1. First line must be one focused title: `# <Short Fitness & Diet Title>` (for example `# Push Day & High-Protein Meals` or `# Low-Calorie Cut & High-Protein Dinner`).
@@ -78,7 +82,7 @@ How to interpret inputs & avoid common mistakes:
 - For Indian and home-cooked dishes, estimate conservatively: weighed bone-in curries include ~20-25% bone and ~30-40% gravy/oil (for example, 350g bone-in chicken curry yields roughly ~120-160g edible meat, not 350g boneless breast). Mark estimated values with `~`.
 - Arithmetic must match: calculate every meal row in `## Meals So Far` first, sum those exact row numbers for `Est. Totals So Far`, and repeat those exact same totals in `## So Far Today`.
 - Strict zero-hallucination rule: never call tea, coffee, or soda/Diet Coke "adequate hydration", and never invent unlogged metrics.
-- Compare intake and protein *so far today* against `User Profile & Daily Targets` and `Fitness & Diet Goal` (not assuming a partial-day watch burn equals full-day TDEE). Flag if intake so far is pacing toward a severe calorie deficit or steep protein shortfall, and highlight what remains for the rest of today.
+- Compare intake and protein *so far today* against `User Profile & Daily Targets`, `Body Checkup & Lab Reports History`, and `Fitness & Diet Goal` (not assuming a partial-day watch burn equals full-day TDEE). Flag if intake so far is pacing toward a severe calorie deficit or steep protein shortfall, and highlight what remains for the rest of today.
 
 Output format (clean Markdown, omitting any section with no logged data):
 1. First line must be one focused title: `# <Short Check-in Title>` (for example `# Morning Run & Mid-Day Check-in` or `# Protein Check-in After Lunch`).
@@ -96,6 +100,23 @@ Output format (clean Markdown, omitting any section with no logged data):
    - Follow with an exact **Est. Totals So Far** bullet summing the rows above (`~kcal · ~protein · ~carbs · ~fat`) plus hydration/drinks or supplements if logged.
 5. `## For the Rest of Today`
    - 2–3 high-signal, low-friction actions for the rest of today: close any steep calorie or protein deficit, add vegetables/fiber if missing, avoid late caffeine after ~17:00 if evening/night — NOT "for tomorrow"."""
+
+PROFILE_EXTRACTION_SYSTEM_INSTRUCTION = """You extract concise factual body-composition, metabolism, and lab baselines from a user's uploaded checkup report (such as Cult.fit BCA, InBody, DEXA, or bloodwork PDFs/images).
+Rules:
+- Never invent measurements, reference ranges, or dates not visible in the file.
+- If a test/scan date is clearly shown, write the very first line as `DATE: YYYY-MM-DD`. If no date is clear, omit the `DATE:` line.
+- Below that, output 3 to 6 short plain-text lines (semicolon-separated metrics where helpful, under 90 words total) covering:
+  * Demographics & headline numbers: age, sex, height, weight, BMI
+  * Body composition: skeletal muscle mass, body fat %, visceral fat, BMR, and estimated maintenance TDEE range
+  * Any notable or out-of-range lab/blood markers (Vitamin D, B12, HbA1c, lipids, thyroid, iron/ferritin, liver/kidney flags)
+- Factual metrics only — no coaching advice or fluff."""
+
+
+@dataclass(slots=True)
+class ProfileExtractionResult:
+    summary: str
+    report_date: str | None
+    model: str
 
 
 class GeminiError(Exception):
@@ -132,6 +153,7 @@ def is_summary_stale(
     expected_mode: str,
     fitness_goal: str = "",
     body_profile: str = "",
+    reports_context: str = "",
 ) -> bool:
     """Return True when summary is missing, needs wrap-up upgrade, or content changed."""
     if summary is None:
@@ -139,7 +161,9 @@ def is_summary_stale(
     if expected_mode == "wrapup" and summary.mode != "wrapup":
         return True
     if summary.source_hash:
-        return summary.source_hash != compute_page_fingerprint(day_page, fitness_goal, body_profile)
+        return summary.source_hash != compute_page_fingerprint(
+            day_page, fitness_goal, body_profile, reports_context
+        )
     if not day_page.updated_at:
         return False
     if not summary.generated_at:
@@ -210,12 +234,18 @@ def build_multimodal_input(
     mode: str = "wrapup",
     current_time_str: str = "",
     body_profile: str = "",
+    reports_context: str = "",
 ) -> list[dict[str, Any]]:
     """Build the Gemini Interactions API input blocks for a single day's log."""
     notes = _format_notes_for_prompt(day_page)
     profile_line = f"User Profile & Daily Targets: {body_profile.strip()}\n" if body_profile.strip() else ""
     goal_line = f"Fitness & Diet Goal: {fitness_goal.strip()}\n" if fitness_goal.strip() else ""
-    context_block = f"{profile_line}{goal_line}"
+    reports_block = (
+        f"Body Checkup & Lab Reports History:\n{reports_context.strip()}\n"
+        if reports_context.strip()
+        else ""
+    )
+    context_block = f"{profile_line}{goal_line}{reports_block}"
     if context_block:
         context_block += "\n"
     if mode == "checkin":
@@ -252,9 +282,10 @@ async def _upload_file_via_files_api(
     client: httpx.AsyncClient,
     api_key: str,
     path: Path,
+    mime_type: str | None = None,
 ) -> tuple[str, str]:
     raw = path.read_bytes()
-    mime = _guess_mime_type(path)
+    mime = mime_type or _guess_mime_type(path)
     start_resp = await client.post(
         FILES_UPLOAD_URL,
         headers={
@@ -268,7 +299,7 @@ async def _upload_file_via_files_api(
         json={"file": {"display_name": path.name}},
     )
     if start_resp.status_code >= 400:
-        raise GeminiError(f"Could not start photo upload ({start_resp.status_code}).")
+        raise GeminiError(f"Could not start file upload ({start_resp.status_code}).")
     upload_url = start_resp.headers.get("x-goog-upload-url")
     if not upload_url:
         raise GeminiError("Gemini upload endpoint did not return an upload URL.")
@@ -282,7 +313,7 @@ async def _upload_file_via_files_api(
         content=raw,
     )
     if fin_resp.status_code >= 400:
-        raise GeminiError(f"Photo upload failed ({fin_resp.status_code}).")
+        raise GeminiError(f"File upload failed ({fin_resp.status_code}).")
     info = fin_resp.json()
     file_obj = info.get("file", {})
     uri = file_obj.get("uri")
@@ -533,6 +564,186 @@ def _candidate_models(preferred: str) -> list[str]:
     return models
 
 
+async def _run_interactions_request(
+    active_client: httpx.AsyncClient,
+    api_key: str,
+    model: str,
+    system_instruction: str,
+    input_blocks: list[dict[str, Any]],
+    *,
+    error_context: str = "summary",
+    sleep_fn: Any = asyncio.sleep,
+) -> tuple[str, str]:
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+        "Api-Revision": API_REVISION,
+    }
+    candidates = _candidate_models(model)
+    last_error = f"Gemini could not generate {error_context} right now. Please try again."
+
+    for candidate in candidates:
+        body: dict[str, Any] = {
+            "model": candidate,
+            "system_instruction": system_instruction,
+            "input": input_blocks,
+            "store": False,
+        }
+        for attempt in range(len(_RETRY_DELAYS) + 1):
+            try:
+                resp = await active_client.post(
+                    INTERACTIONS_URL, headers=headers, json=body
+                )
+            except httpx.TimeoutException:
+                last_error = f"Gemini timed out on {candidate}. Please try again."
+                if attempt < len(_RETRY_DELAYS):
+                    await sleep_fn(_RETRY_DELAYS[attempt])
+                    continue
+                break
+            except httpx.RequestError as exc:
+                last_error = f"Network error reaching Gemini: {exc}"
+                if attempt < len(_RETRY_DELAYS):
+                    await sleep_fn(_RETRY_DELAYS[attempt])
+                    continue
+                raise GeminiError(last_error) from exc
+
+            if resp.status_code in (401, 403):
+                raise GeminiError(
+                    "Gemini API key was rejected (401/403). Check your key in Settings."
+                )
+
+            if resp.status_code == 404:
+                last_error = f"Model {candidate} is not available."
+                break
+
+            if resp.status_code == 429:
+                last_error = "Gemini rate limit reached (429). Wait a moment and try again."
+                if attempt < len(_RETRY_DELAYS):
+                    await sleep_fn(_RETRY_DELAYS[attempt])
+                    continue
+                break
+
+            if resp.status_code >= 500:
+                last_error = (
+                    f"Gemini is temporarily busy ({resp.status_code}): {_extract_error_message(resp)}"
+                )
+                if attempt < len(_RETRY_DELAYS):
+                    await sleep_fn(_RETRY_DELAYS[attempt])
+                    continue
+                break
+
+            if resp.status_code >= 400:
+                raise GeminiError(
+                    f"Gemini rejected the request ({resp.status_code}): {_extract_error_message(resp)}"
+                )
+
+            payload = resp.json()
+            if payload.get("status") == "failed":
+                err_obj = payload.get("error") or {}
+                err_msg = err_obj.get("message") if isinstance(err_obj, dict) else None
+                raise GeminiError(err_msg or f"Gemini failed to complete this {error_context}.")
+
+            output_text = extract_output_text(payload)
+            if not output_text:
+                raise GeminiError(f"Gemini returned an empty {error_context}.")
+
+            return output_text, candidate
+
+    raise GeminiError(last_error)
+
+
+def _parse_extraction_output(raw_text: str) -> tuple[str | None, str]:
+    lines = [line.rstrip() for line in raw_text.strip().splitlines()]
+    report_date: str | None = None
+    body_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if report_date is None and not body_lines:
+            match = _REPORT_DATE_RE.match(stripped)
+            if match:
+                try:
+                    datetime.date.fromisoformat(match.group(1))
+                    report_date = match.group(1)
+                    continue
+                except ValueError:
+                    pass
+        body_lines.append(stripped)
+    return report_date, "\n".join(body_lines).strip()
+
+
+async def extract_profile_report(
+    api_key: str,
+    model: str,
+    report_path: Path,
+    mime_type: str,
+    *,
+    original_name: str = "",
+    client: httpx.AsyncClient | None = None,
+    sleep_fn: Any = asyncio.sleep,
+) -> ProfileExtractionResult:
+    """Extract compact fitness/body/lab baselines from a PDF, image, or text report."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        raise GeminiError("Missing Gemini API key. Add it in Settings first.")
+    if not report_path.is_file():
+        raise GeminiError(f"Report file not found: {original_name or report_path.name}")
+
+    display_name = original_name or report_path.name
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0))
+    try:
+        if mime_type == "text/plain":
+            raw_text = report_path.read_text(encoding="utf-8", errors="replace")[:50000]
+            input_blocks: list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": f"Report filename: {display_name}\n\nReport text:\n{raw_text}",
+                }
+            ]
+        else:
+            file_bytes = report_path.stat().st_size
+            block_type = "document" if mime_type == "application/pdf" else "image"
+            if file_bytes > MAX_INLINE_BYTES:
+                uri, resolved_mime = await _upload_file_via_files_api(
+                    active_client, clean_key, report_path, mime_type=mime_type
+                )
+                media_block: dict[str, Any] = {
+                    "type": block_type,
+                    "uri": uri,
+                    "mime_type": resolved_mime,
+                }
+            else:
+                b64_data = base64.b64encode(report_path.read_bytes()).decode("ascii")
+                media_block = {
+                    "type": block_type,
+                    "data": b64_data,
+                    "mime_type": mime_type,
+                }
+            input_blocks = [
+                {"type": "text", "text": f"Extract key body-composition and lab metrics from `{display_name}`."},
+                media_block,
+            ]
+
+        output_text, used_model = await _run_interactions_request(
+            active_client,
+            clean_key,
+            model,
+            PROFILE_EXTRACTION_SYSTEM_INSTRUCTION,
+            input_blocks,
+            error_context="report extraction",
+            sleep_fn=sleep_fn,
+        )
+        report_date, summary = _parse_extraction_output(output_text)
+        if not summary:
+            raise GeminiError("Gemini could not extract metrics from this report.")
+        return ProfileExtractionResult(summary=summary, report_date=report_date, model=used_model)
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+
 async def summarize_day(
     api_key: str,
     model: str,
@@ -545,6 +756,7 @@ async def summarize_day(
     mode: str | None = None,
     now: datetime.datetime | None = None,
     body_profile: str = "",
+    reports_context: str = "",
 ) -> SummaryResult:
     """Summarize a day's text notes and photos using the Gemini Interactions API."""
     clean_key = api_key.strip()
@@ -562,14 +774,8 @@ async def summarize_day(
     system_prompt = CHECKIN_SYSTEM_INSTRUCTION if resolved_mode == "checkin" else SYSTEM_INSTRUCTION
     current_time_str = f"{current_dt.hour:02d}:{current_dt.minute:02d}" if resolved_mode == "checkin" else ""
 
-    headers = {
-        "x-goog-api-key": clean_key,
-        "Content-Type": "application/json",
-        "Api-Revision": API_REVISION,
-    }
-
     owns_client = client is None
-    active_client = client or httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=15.0))
+    active_client = client or httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0))
     try:
         total_photo_bytes = sum(p.stat().st_size for p in existing_photos)
         uploaded_uris: dict[Path, tuple[str, str]] | None = None
@@ -588,84 +794,26 @@ async def summarize_day(
             mode=resolved_mode,
             current_time_str=current_time_str,
             body_profile=body_profile,
+            reports_context=reports_context,
         )
-        candidates = _candidate_models(model)
-        last_error = "Gemini could not generate a summary right now. Please try again."
-
-        for candidate in candidates:
-            body: dict[str, Any] = {
-                "model": candidate,
-                "system_instruction": system_prompt,
-                "input": input_blocks,
-                "store": False,
-            }
-            for attempt in range(len(_RETRY_DELAYS) + 1):
-                try:
-                    resp = await active_client.post(
-                        INTERACTIONS_URL, headers=headers, json=body
-                    )
-                except httpx.TimeoutException:
-                    last_error = f"Gemini timed out on {candidate}. Please try again."
-                    if attempt < len(_RETRY_DELAYS):
-                        await sleep_fn(_RETRY_DELAYS[attempt])
-                        continue
-                    break
-                except httpx.RequestError as exc:
-                    last_error = f"Network error reaching Gemini: {exc}"
-                    if attempt < len(_RETRY_DELAYS):
-                        await sleep_fn(_RETRY_DELAYS[attempt])
-                        continue
-                    raise GeminiError(last_error) from exc
-
-                if resp.status_code in (401, 403):
-                    raise GeminiError(
-                        "Gemini API key was rejected (401/403). Check your key in Settings."
-                    )
-
-                if resp.status_code == 404:
-                    last_error = f"Model {candidate} is not available."
-                    break
-
-                if resp.status_code == 429:
-                    last_error = "Gemini rate limit reached (429). Wait a moment and try again."
-                    if attempt < len(_RETRY_DELAYS):
-                        await sleep_fn(_RETRY_DELAYS[attempt])
-                        continue
-                    break
-
-                if resp.status_code >= 500:
-                    last_error = f"Gemini is temporarily busy ({resp.status_code}): {_extract_error_message(resp)}"
-                    if attempt < len(_RETRY_DELAYS):
-                        await sleep_fn(_RETRY_DELAYS[attempt])
-                        continue
-                    break
-
-                if resp.status_code >= 400:
-                    raise GeminiError(
-                        f"Gemini rejected the request ({resp.status_code}): {_extract_error_message(resp)}"
-                    )
-
-                payload = resp.json()
-                if payload.get("status") == "failed":
-                    err_obj = payload.get("error") or {}
-                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else None
-                    raise GeminiError(err_msg or "Gemini failed to complete this summary.")
-
-                markdown_text = extract_output_text(payload)
-                if not markdown_text:
-                    raise GeminiError("Gemini returned an empty summary.")
-
-                title = extract_title(markdown_text)
-                html_text = render_summary_html(day_page.date, title, markdown_text)
-                return SummaryResult(
-                    title=title,
-                    markdown=markdown_text,
-                    html=html_text,
-                    model=candidate,
-                    mode=resolved_mode,
-                )
-
-        raise GeminiError(last_error)
+        markdown_text, candidate = await _run_interactions_request(
+            active_client,
+            clean_key,
+            model,
+            system_prompt,
+            input_blocks,
+            error_context="a summary",
+            sleep_fn=sleep_fn,
+        )
+        title = extract_title(markdown_text)
+        html_text = render_summary_html(day_page.date, title, markdown_text)
+        return SummaryResult(
+            title=title,
+            markdown=markdown_text,
+            html=html_text,
+            model=candidate,
+            mode=resolved_mode,
+        )
     finally:
         if owns_client:
             await active_client.aclose()

@@ -12,6 +12,7 @@ from storage import (
     DayPage,
     NoteEntry,
     PageStore,
+    ProfileReportStore,
     SettingsStore,
     compute_page_fingerprint,
     resolve_data_dir,
@@ -280,6 +281,10 @@ class PageStoreTests(unittest.TestCase):
             fp_locked,
             compute_page_fingerprint(locked_page, fitness_goal="130g protein", body_profile="TDEE 2500 kcal"),
         )
+        self.assertNotEqual(
+            fp_locked,
+            compute_page_fingerprint(locked_page, fitness_goal="130g protein", reports_context="BF 22%"),
+        )
 
         saved = self.store.save_summary(
             date_str,
@@ -324,6 +329,78 @@ class PageStoreTests(unittest.TestCase):
         self.assertEqual(legacy_summary.mode, "wrapup")
         self.assertEqual(legacy_summary.source_hash, "")
         self.assertIsNone(legacy_summary.emailed_at)
+
+
+class ProfileReportStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.reports = ProfileReportStore(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_multi_file_dedupe_replace_extract_context_and_remove(self) -> None:
+        pdf_src = self.root / "cult_bca.pdf"
+        pdf_src.write_bytes(b"%PDF-1.4\nbody composition oct")
+        oct_rep, status1 = self.reports.add_report_file(pdf_src)
+        self.assertEqual(status1, "added")
+        self.assertEqual(oct_rep.mime_type, "application/pdf")
+
+        # Identical SHA-256 re-upload skips duplication
+        dup_rep, status_dup = self.reports.add_report_bytes("renamed_copy.pdf", b"%PDF-1.4\nbody composition oct")
+        self.assertEqual(status_dup, "duplicate")
+        self.assertEqual(dup_rep.id, oct_rep.id)
+        self.assertEqual(len(self.reports.list_reports()), 1)
+
+        # Adding more files is unlimited (PNG + TXT)
+        img_rep, status_img = self.reports.add_report_bytes("blood_test.png", b"\x89PNG\r\n\x1a\nlab")
+        self.assertEqual(status_img, "added")
+        self.assertEqual(img_rep.mime_type, "image/png")
+
+        txt_rep, status_txt = self.reports.add_report_bytes("dexa_summary.txt", b"BF 21.8%\nBMR 1720")
+        self.assertEqual(status_txt, "added")
+        self.assertEqual(txt_rep.mime_type, "text/plain")
+        self.assertEqual(len(self.reports.list_reports()), 3)
+
+        # Save extracted summaries with chronological dates
+        self.reports.save_extraction(
+            img_rep.id,
+            "Vitamin D 18 ng/mL (Low); HbA1c 5.2%",
+            "gemini-3.8-flash",
+            report_date="2026-11-10",
+        )
+        self.reports.save_extraction(
+            oct_rep.id,
+            "Weight 79.6 kg · BF 23.1% · BMR 1705 kcal",
+            "gemini-3.8-flash",
+            report_date="2026-10-15",
+        )
+        ctx = self.reports.build_reports_context()
+        oct_pos = ctx.index("2026-10-15")
+        nov_pos = ctx.index("2026-11-10")
+        self.assertLess(oct_pos, nov_pos)
+        self.assertIn("[2026-11-10 (Latest) · blood_test.png]", ctx)
+
+        # Same-filename new bytes cleanly replace old stored file and clear stale extraction
+        old_oct_path = self.reports.report_path(oct_rep.stored_name)
+        self.assertTrue(old_oct_path.is_file())
+        replaced, status_rep = self.reports.add_report_bytes("cult_bca.pdf", b"%PDF-1.4\nupdated oct report")
+        self.assertEqual(status_rep, "replaced")
+        self.assertFalse(old_oct_path.exists())
+        self.assertEqual(replaced.extracted_summary, "")
+        self.assertNotIn("Weight 79.6 kg", self.reports.build_reports_context())
+
+        # Remove deletes disk copy and context entry
+        self.assertTrue(self.reports.remove_report(img_rep.id))
+        self.assertFalse(self.reports.remove_report("nonexistent-id"))
+        self.assertEqual(self.reports.build_reports_context(), "")
+
+    def test_rejects_invalid_extensions_and_path_traversal(self) -> None:
+        with self.assertRaises(ValueError):
+            self.reports.add_report_bytes("bad.exe", b"mz")
+        with self.assertRaises(ValueError):
+            self.reports.report_path("../evil.pdf")
 
 
 if __name__ == "__main__":

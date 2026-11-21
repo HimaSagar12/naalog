@@ -318,6 +318,81 @@ class GeminiServiceTests(unittest.TestCase):
             self.assertIn("sum those exact row numbers", instr)
             self.assertIn("caffeine", instr)
 
+        # Reports context triggers staleness and embeds into multimodal prompt
+        self.assertTrue(
+            gemini_service.is_summary_stale(
+                page,
+                checkin_summary,
+                expected_mode="checkin",
+                fitness_goal="130g protein",
+                reports_context="- [2026-11-10 (Latest) · cult.pdf] Weight 78kg, BF 21.5%",
+            )
+        )
+        blocks_with_reports = gemini_service.build_multimodal_input(
+            page,
+            [],
+            reports_context="- [2026-11-10 (Latest) · cult.pdf] Weight 78kg, BF 21.5%",
+        )
+        self.assertIn("Body Checkup & Lab Reports History:", str(blocks_with_reports[0]["text"]))
+        self.assertIn("Weight 78kg, BF 21.5%", str(blocks_with_reports[0]["text"]))
+
+    def test_extract_profile_report_supports_pdf_image_and_txt(self) -> None:
+        pdf_path = self.root / "cult_checkup.pdf"
+        pdf_path.write_bytes(b"%PDF-1.4\nfake pdf")
+        img_path = self.root / "scan.png"
+        img_path.write_bytes(b"\x89PNG\r\n\x1a\n")
+        txt_path = self.root / "notes.txt"
+        txt_path.write_text("BMR: 1710 kcal\nWeight: 78 kg", encoding="utf-8")
+
+        captured_inputs: list[list[dict]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_inputs.append(body["input"])
+            idx = len(captured_inputs)
+            if idx == 1:
+                text = "DATE: 2026-10-18\nWeight 78.4 kg; BF 21.6%\nBMR 1715 kcal; Est TDEE ~2500 kcal"
+            else:
+                text = "Vitamin D 19 ng/mL (Low)"
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}],
+                },
+            )
+
+        async def _run_all() -> tuple[
+            gemini_service.ProfileExtractionResult,
+            gemini_service.ProfileExtractionResult,
+            gemini_service.ProfileExtractionResult,
+        ]:
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as client:
+                r1 = await gemini_service.extract_profile_report(
+                    "test-key", "gemini-3.8-flash", pdf_path, "application/pdf", client=client
+                )
+                r2 = await gemini_service.extract_profile_report(
+                    "test-key", "gemini-3.8-flash", img_path, "image/png", client=client
+                )
+                r3 = await gemini_service.extract_profile_report(
+                    "test-key", "gemini-3.8-flash", txt_path, "text/plain", client=client
+                )
+                return r1, r2, r3
+
+        res_pdf, res_img, res_txt = asyncio.run(_run_all())
+        self.assertEqual(res_pdf.report_date, "2026-10-18")
+        self.assertEqual(res_pdf.summary, "Weight 78.4 kg; BF 21.6%\nBMR 1715 kcal; Est TDEE ~2500 kcal")
+        self.assertEqual(captured_inputs[0][1]["type"], "document")
+        self.assertEqual(captured_inputs[0][1]["mime_type"], "application/pdf")
+
+        self.assertIsNone(res_img.report_date)
+        self.assertEqual(captured_inputs[1][1]["type"], "image")
+        self.assertEqual(captured_inputs[1][1]["mime_type"], "image/png")
+
+        self.assertEqual(captured_inputs[2][0]["type"], "text")
+        self.assertIn("BMR: 1710 kcal", captured_inputs[2][0]["text"])
+
 
 class MailerTests(unittest.TestCase):
     def setUp(self) -> None:

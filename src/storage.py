@@ -157,6 +157,7 @@ def compute_page_fingerprint(
     day_page: DayPage,
     fitness_goal: str = "",
     body_profile: str = "",
+    reports_context: str = "",
 ) -> str:
     """Return a stable content hash so locking a draft does not falsely mark summaries stale."""
     payload = json.dumps(
@@ -165,6 +166,7 @@ def compute_page_fingerprint(
             "photos": list(day_page.photos),
             "goal": fitness_goal.strip(),
             "profile": body_profile.strip(),
+            "reports": reports_context.strip(),
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -585,3 +587,265 @@ class PageStore:
             )
         summaries.sort(key=lambda s: s.date, reverse=True)
         return summaries
+
+
+_REPORT_MIME_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".txt": "text/plain",
+    ".md": "text/plain",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".gif": "image/gif",
+}
+
+
+@dataclass(slots=True)
+class ProfileReport:
+    id: str
+    original_name: str
+    stored_name: str
+    mime_type: str
+    sha256: str
+    uploaded_at: str
+    report_date: str | None = None
+    extracted_summary: str = ""
+    extracted_model: str = ""
+    extracted_at: str | None = None
+
+
+class ProfileReportStore:
+    """Stores persistent body checkup / lab report files and their extracted summaries."""
+
+    def __init__(self, base_dir: Path | str | None = None) -> None:
+        self.base_dir = Path(base_dir) if base_dir is not None else resolve_data_dir()
+        self.reports_dir = self.base_dir / "profile_docs"
+        self.index_path = self.reports_dir / "reports.json"
+
+    @staticmethod
+    def _validate_stored_name(filename: str) -> str:
+        if (
+            not isinstance(filename, str)
+            or not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or filename in (".", "..")
+        ):
+            raise ValueError(f"Invalid report filename: {filename!r}")
+        return filename
+
+    def report_path(self, stored_name: str) -> Path:
+        return self.reports_dir / self._validate_stored_name(stored_name)
+
+    @staticmethod
+    def _guess_report_mime(ext: str) -> str:
+        norm = PageStore._normalize_ext(ext)
+        if norm not in _REPORT_MIME_BY_EXT:
+            raise ValueError(f"Unsupported report file type: {ext!r}")
+        return _REPORT_MIME_BY_EXT[norm]
+
+    def _load_entries(self) -> list[ProfileReport]:
+        if not self.index_path.is_file():
+            return []
+        try:
+            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+        items: list[ProfileReport] = []
+        for entry in raw:
+            if not isinstance(entry, dict):
+                continue
+            stored_name = entry.get("stored_name", "")
+            try:
+                path = self.report_path(stored_name)
+            except ValueError:
+                continue
+            if not path.is_file():
+                continue
+            report_id = entry.get("id")
+            original_name = entry.get("original_name")
+            mime_type = entry.get("mime_type")
+            sha256 = entry.get("sha256")
+            uploaded_at = entry.get("uploaded_at")
+            if not all(
+                isinstance(v, str) and v
+                for v in (report_id, original_name, mime_type, sha256, uploaded_at)
+            ):
+                continue
+            report_date = entry.get("report_date")
+            if isinstance(report_date, str):
+                try:
+                    report_date = PageStore.validate_date(report_date)
+                except ValueError:
+                    report_date = None
+            else:
+                report_date = None
+            extracted_summary = entry.get("extracted_summary")
+            extracted_model = entry.get("extracted_model")
+            extracted_at = entry.get("extracted_at")
+            items.append(
+                ProfileReport(
+                    id=report_id,
+                    original_name=original_name,
+                    stored_name=stored_name,
+                    mime_type=mime_type,
+                    sha256=sha256,
+                    uploaded_at=uploaded_at,
+                    report_date=report_date,
+                    extracted_summary=extracted_summary if isinstance(extracted_summary, str) else "",
+                    extracted_model=extracted_model if isinstance(extracted_model, str) else "",
+                    extracted_at=extracted_at if isinstance(extracted_at, str) and extracted_at else None,
+                )
+            )
+        return items
+
+    def _save_entries(self, items: list[ProfileReport]) -> None:
+        if not items:
+            if self.index_path.exists():
+                self.index_path.unlink(missing_ok=True)
+            return
+        _atomic_write_text(
+            self.index_path,
+            json.dumps([asdict(item) for item in items], indent=2, ensure_ascii=False) + "\n",
+        )
+
+    def list_reports(self) -> list[ProfileReport]:
+        items = self._load_entries()
+        items.sort(key=lambda item: (item.report_date or item.uploaded_at[:10], item.uploaded_at))
+        return items
+
+    def add_report_bytes(self, original_name: str, data: bytes) -> tuple[ProfileReport, str]:
+        if not data:
+            raise ValueError("Selected report file is empty.")
+        clean_name = Path(original_name).name.strip() or "report"
+        suffix = Path(clean_name).suffix.lower()
+        if not suffix:
+            suffix = ".pdf" if data.startswith(b"%PDF") else ".jpg"
+            clean_name = f"{clean_name}{suffix}"
+        mime_type = self._guess_report_mime(suffix)
+        digest = hashlib.sha256(data).hexdigest()
+
+        items = self._load_entries()
+        for existing in items:
+            if existing.sha256 == digest:
+                return existing, "duplicate"
+
+        status = "added"
+        remaining: list[ProfileReport] = []
+        for existing in items:
+            if existing.original_name.lower() == clean_name.lower():
+                status = "replaced"
+                try:
+                    self.report_path(existing.stored_name).unlink(missing_ok=True)
+                except ValueError:
+                    pass
+            else:
+                remaining.append(existing)
+
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        token = uuid.uuid4().hex[:6]
+        stored_name = f"{stamp}_{token}{PageStore._normalize_ext(suffix)}"
+        _atomic_write_bytes(self.report_path(stored_name), data)
+
+        created = ProfileReport(
+            id=uuid.uuid4().hex[:10],
+            original_name=clean_name,
+            stored_name=stored_name,
+            mime_type=mime_type,
+            sha256=digest,
+            uploaded_at=_now_iso(),
+        )
+        remaining.append(created)
+        self._save_entries(remaining)
+        return created, status
+
+    def add_report_file(
+        self,
+        source_path: str | Path,
+        original_name: str | None = None,
+    ) -> tuple[ProfileReport, str]:
+        src = Path(source_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Source report does not exist: {src}")
+        return self.add_report_bytes(original_name or src.name, src.read_bytes())
+
+    def save_extraction(
+        self,
+        report_id: str,
+        extracted_summary: str,
+        model: str,
+        report_date: str | None = None,
+    ) -> ProfileReport | None:
+        valid_date: str | None = None
+        if report_date:
+            try:
+                valid_date = PageStore.validate_date(report_date)
+            except ValueError:
+                valid_date = None
+
+        items = self._load_entries()
+        updated_item: ProfileReport | None = None
+        for idx, item in enumerate(items):
+            if item.id == report_id:
+                updated_item = ProfileReport(
+                    id=item.id,
+                    original_name=item.original_name,
+                    stored_name=item.stored_name,
+                    mime_type=item.mime_type,
+                    sha256=item.sha256,
+                    uploaded_at=item.uploaded_at,
+                    report_date=valid_date,
+                    extracted_summary=extracted_summary.strip(),
+                    extracted_model=model,
+                    extracted_at=_now_iso(),
+                )
+                items[idx] = updated_item
+                break
+        if updated_item is None:
+            return None
+        self._save_entries(items)
+        return updated_item
+
+    def remove_report(self, report_id: str) -> bool:
+        items = self._load_entries()
+        kept: list[ProfileReport] = []
+        removed = False
+        for item in items:
+            if item.id == report_id:
+                removed = True
+                try:
+                    self.report_path(item.stored_name).unlink(missing_ok=True)
+                except ValueError:
+                    pass
+            else:
+                kept.append(item)
+        if not removed:
+            return False
+        self._save_entries(kept)
+        if not kept and self.reports_dir.is_dir():
+            try:
+                self.reports_dir.rmdir()
+            except OSError:
+                pass
+        return True
+
+    def build_reports_context(self) -> str:
+        extracted = [item for item in self.list_reports() if item.extracted_summary.strip()]
+        if not extracted:
+            return ""
+        lines: list[str] = []
+        last_idx = len(extracted) - 1
+        for idx, item in enumerate(extracted):
+            date_label = item.report_date or item.uploaded_at[:10]
+            latest_tag = " (Latest)" if idx == last_idx else ""
+            compact = " | ".join(
+                part.strip() for part in item.extracted_summary.splitlines() if part.strip()
+            )
+            lines.append(f"- [{date_label}{latest_tag} · {item.original_name}] {compact}")
+        return "\n".join(lines)

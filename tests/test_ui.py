@@ -13,7 +13,7 @@ import flet as ft
 import camera
 import main
 from gemini_service import SummaryResult
-from storage import AppSettings, PageStore, SettingsStore, compute_page_fingerprint
+from storage import AppSettings, PageStore, ProfileReportStore, SettingsStore, compute_page_fingerprint
 
 
 class _FakeFuture:
@@ -150,6 +150,9 @@ class UISmokeTests(unittest.TestCase):
             settings_dlg = fake_page.dialogs[-1]
             self.assertIsInstance(settings_dlg, ft.AlertDialog)
             dlg_controls = _walk_controls(settings_dlg)
+            self.assertTrue(
+                any(isinstance(c, ft.TextButton) and c.content == "Add Files" for c in dlg_controls)
+            )
             api_field = next(
                 c for c in dlg_controls if isinstance(c, ft.TextField) and c.label == "Gemini API Key"
             )
@@ -362,8 +365,12 @@ class UISmokeTests(unittest.TestCase):
         summarize_calls: list[dict] = []
         send_calls: list[dict] = []
 
-        async def fake_summarize(api_key, model, page, photos, fitness_goal="", body_profile="", mode=None):
-            summarize_calls.append({"date": page.date, "mode": mode, "text": page.text})
+        async def fake_summarize(
+            api_key, model, page, photos, fitness_goal="", body_profile="", reports_context="", mode=None
+        ):
+            summarize_calls.append(
+                {"date": page.date, "mode": mode, "text": page.text, "reports_context": reports_context}
+            )
             return SummaryResult(
                 title="Evening Wrap",
                 markdown=f"# Evening Wrap\n\n{page.text}",
@@ -458,7 +465,10 @@ class UISmokeTests(unittest.TestCase):
         self.assertEqual(len(summarize_calls), 1)
         self.assertEqual(len(send_calls), 1)
 
-        # Adding late entry to yesterday triggers fresh wrap-up + email on next open
+        # Adding late entry to yesterday triggers fresh wrap-up + email on next open (and includes report context)
+        reports = ProfileReportStore(self.data_dir)
+        rep, _ = reports.add_report_bytes("cult.pdf", b"%PDF-1.4\nbca")
+        reports.save_extraction(rep.id, "BF 22% · BMR 1700", "gemini-3.8-flash", report_date="2026-11-15")
         store.commit_draft(yesterday_str, "Late walk 20m")
         third = asyncio.run(
             main.auto_email_previous_day(
@@ -467,10 +477,12 @@ class UISmokeTests(unittest.TestCase):
                 today=today_date,
                 summarize_fn=fake_summarize,
                 send_fn=fake_send,
+                report_store=reports,
             )
         )
         self.assertEqual(third, yesterday_str)
         self.assertEqual(len(summarize_calls), 2)
+        self.assertIn("BF 22% · BMR 1700", summarize_calls[1]["reports_context"])
         self.assertEqual(len(send_calls), 2)
 
         # UI stale-summary guard triggers regeneration when notes changed after prior summary
@@ -483,7 +495,12 @@ class UISmokeTests(unittest.TestCase):
             html="<h1>Oats</h1>",
             model="gemini-3.5-flash-lite",
             mode="wrapup",
-            source_hash=compute_page_fingerprint(today_page, full_settings.fitness_goal),
+            source_hash=compute_page_fingerprint(
+                today_page,
+                full_settings.fitness_goal,
+                full_settings.body_profile,
+                reports.build_reports_context(),
+            ),
         )
         fake_page = _FakePage()
         with mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": str(self.data_dir)}):

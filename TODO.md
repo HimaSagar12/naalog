@@ -10,3 +10,6 @@
 ## 3. Backup & Signing Improvements
 - Add one-tap `.zip` backup/export & restore for all daily logs, photos, and summaries.
 - Configure a permanent Android upload/release keystore in `pyproject.toml` instead of relying on debug key signing across devices.
+
+## 4. HTML Email Horizontal Dividers (`<hr>`)
+- Render Markdown `---` lines cleanly as thin `<hr>` dividers in `render_summary_html` (`src/gemini_service.py`) instead of literal dashes.

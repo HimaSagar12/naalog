@@ -17,6 +17,7 @@ from gemini_service import (  # noqa: E402
     GeminiError,
     _entry_time_hint,
     determine_summary_mode,
+    extract_profile_report,
     is_summary_stale,
     summarize_day,
 )
@@ -27,6 +28,7 @@ from storage import (  # noqa: E402
     DayPage,
     DaySummary,
     PageStore,
+    ProfileReportStore,
     SettingsStore,
     compute_page_fingerprint,
 )
@@ -61,6 +63,7 @@ async def auto_email_previous_day(
     today: datetime.date | None = None,
     summarize_fn: object = summarize_day,
     send_fn: object = send_summary_email,
+    report_store: ProfileReportStore | None = None,
 ) -> str | None:
     """Generate (if missing/stale/non-wrapup) and email yesterday's wrap-up once."""
     if (
@@ -78,6 +81,7 @@ async def auto_email_previous_day(
     if not y_page.text.strip() and not existing_photos:
         return None
 
+    reports_context = report_store.build_reports_context() if report_store is not None else ""
     y_summary = store.load_summary(yesterday_str)
     needs_refresh = is_summary_stale(
         y_page,
@@ -85,6 +89,7 @@ async def auto_email_previous_day(
         expected_mode="wrapup",
         fitness_goal=settings.fitness_goal,
         body_profile=settings.body_profile,
+        reports_context=reports_context,
     )
     if (
         y_summary is not None
@@ -102,6 +107,7 @@ async def auto_email_previous_day(
             existing_photos,
             fitness_goal=settings.fitness_goal,
             body_profile=settings.body_profile,
+            reports_context=reports_context,
             mode="wrapup",
         )
         y_summary = store.save_summary(
@@ -111,7 +117,9 @@ async def auto_email_previous_day(
             result.html,
             result.model,
             mode=result.mode,
-            source_hash=compute_page_fingerprint(y_page, settings.fitness_goal, settings.body_profile),
+            source_hash=compute_page_fingerprint(
+                y_page, settings.fitness_goal, settings.body_profile, reports_context
+            ),
         )
 
     if y_summary is None:
@@ -125,6 +133,7 @@ async def auto_email_previous_day(
 def main(page: ft.Page) -> None:
     store = PageStore()
     settings_store = SettingsStore()
+    report_store = ProfileReportStore()
     current_date = datetime.date.today().isoformat()
     current_page_data = DayPage(date=current_date)
     save_task: object | None = None
@@ -593,12 +602,225 @@ def main(page: ft.Page) -> None:
             active_color=ACCENT_COLOR,
         )
 
+        settings_open = True
+        reports_status = ft.Text("", size=11, color=MUTED_COLOR, visible=False)
+        reports_list_col = ft.Column(spacing=6, tight=True)
+
+        def refresh_reports_list() -> None:
+            stored = report_store.list_reports()
+            reanalyze_btn.visible = len(stored) > 0
+            if not stored:
+                reports_list_col.controls = [
+                    ft.Text(
+                        "No reports added yet (optional monthly Cult BCA, bloodwork, etc.).",
+                        size=12,
+                        color=MUTED_COLOR,
+                    )
+                ]
+                return
+
+            cards: list[ft.Control] = []
+            for item in stored:
+                date_tag = item.report_date or item.uploaded_at[:10]
+                if item.extracted_summary.strip():
+                    sub_text = f"{date_tag} · {item.extracted_summary}"
+                    sub_color = MUTED_COLOR
+                else:
+                    sub_text = f"{date_tag} · Not analyzed yet (add API key & tap refresh)"
+                    sub_color = ACCENT_COLOR
+
+                cards.append(
+                    ft.Container(
+                        bgcolor=BG_COLOR,
+                        border_radius=8,
+                        border=ft.Border.all(1, BORDER_COLOR),
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                        content=ft.Column(
+                            spacing=2,
+                            tight=True,
+                            controls=[
+                                ft.Row(
+                                    spacing=4,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                    controls=[
+                                        ft.Text(
+                                            item.original_name,
+                                            size=12,
+                                            weight=ft.FontWeight.W_500,
+                                            color=TEXT_COLOR,
+                                            expand=True,
+                                            max_lines=1,
+                                            overflow=ft.TextOverflow.ELLIPSIS,
+                                        ),
+                                        ft.IconButton(
+                                            icon=ft.Icons.CLOSE,
+                                            icon_color=MUTED_COLOR,
+                                            icon_size=15,
+                                            width=26,
+                                            height=26,
+                                            padding=ft.Padding.all(2),
+                                            tooltip="Remove report",
+                                            on_click=lambda _, rid=item.id: handle_remove_report(rid),
+                                        ),
+                                    ],
+                                ),
+                                ft.Text(
+                                    sub_text,
+                                    size=11,
+                                    color=sub_color,
+                                    max_lines=3,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            ],
+                        ),
+                    )
+                )
+            reports_list_col.controls = cards
+
+        async def _extract_reports(report_ids: list[str]) -> None:
+            api_key = (api_key_field.value or "").strip()
+            selected = (model_dropdown.value or DEFAULT_GEMINI_MODEL).strip()
+            if not api_key:
+                reports_status.value = "Saved locally — add Gemini API key and tap refresh to analyze."
+                reports_status.visible = bool(report_ids)
+                if settings_open:
+                    page.update()
+                return
+
+            by_id = {r.id: r for r in report_store.list_reports()}
+            targets = [by_id[rid] for rid in report_ids if rid in by_id]
+            if not targets:
+                return
+
+            failures = 0
+            for idx, item in enumerate(targets, start=1):
+                reports_status.value = f"Analyzing {item.original_name} ({idx}/{len(targets)})..."
+                reports_status.color = MUTED_COLOR
+                reports_status.visible = True
+                if settings_open:
+                    page.update()
+                try:
+                    extracted = await extract_profile_report(
+                        api_key,
+                        selected,
+                        report_store.report_path(item.stored_name),
+                        item.mime_type,
+                        original_name=item.original_name,
+                    )
+                    report_store.save_extraction(
+                        item.id,
+                        extracted.summary,
+                        extracted.model,
+                        report_date=extracted.report_date,
+                    )
+                except Exception:
+                    failures += 1
+                refresh_reports_list()
+                if settings_open:
+                    page.update()
+
+            if failures:
+                reports_status.value = f"Finished with {failures} analysis error(s)."
+                reports_status.color = DANGER_COLOR
+            else:
+                reports_status.value = "Reports analyzed and ready for summaries."
+                reports_status.color = ACCENT_COLOR
+            reports_status.visible = True
+            if settings_open:
+                page.update()
+
+        async def handle_upload_reports(_: object = None) -> None:
+            try:
+                picked_files = await file_picker.pick_files(
+                    dialog_title="Add body checkup / lab reports",
+                    file_type=ft.FilePickerFileType.CUSTOM,
+                    allowed_extensions=["pdf", "png", "jpg", "jpeg", "webp", "heic", "txt"],
+                    allow_multiple=True,
+                )
+            except Exception:
+                show_message("Could not open file picker")
+                return
+
+            if not picked_files:
+                return
+
+            pending_ids: list[str] = []
+            duplicates = 0
+            for picked in picked_files:
+                try:
+                    if picked.path:
+                        report, status = report_store.add_report_file(
+                            picked.path, original_name=picked.name or None
+                        )
+                    elif picked.bytes:
+                        report, status = report_store.add_report_bytes(
+                            picked.name or "report.pdf", picked.bytes
+                        )
+                    else:
+                        continue
+                except Exception as exc:
+                    show_message(f"Skipped file: {exc}")
+                    continue
+
+                if status == "duplicate":
+                    duplicates += 1
+                else:
+                    pending_ids.append(report.id)
+
+            refresh_reports_list()
+            if duplicates and not pending_ids:
+                reports_status.value = "Already uploaded (skipped duplicate file)."
+                reports_status.color = MUTED_COLOR
+                reports_status.visible = True
+            if settings_open:
+                page.update()
+            if pending_ids:
+                await _extract_reports(pending_ids)
+
+        async def handle_reanalyze_reports(_: object = None) -> None:
+            all_ids = [item.id for item in report_store.list_reports()]
+            if not all_ids:
+                return
+            await _extract_reports(all_ids)
+
+        def handle_remove_report(report_id: str) -> None:
+            report_store.remove_report(report_id)
+            reports_status.visible = False
+            refresh_reports_list()
+            if settings_open:
+                page.update()
+
+        reanalyze_btn = ft.IconButton(
+            icon=ft.Icons.REFRESH,
+            icon_color=MUTED_COLOR,
+            icon_size=18,
+            width=30,
+            height=30,
+            padding=ft.Padding.all(2),
+            tooltip="Re-analyze all reports",
+            visible=False,
+            on_click=handle_reanalyze_reports,
+        )
+        upload_reports_btn = ft.TextButton(
+            content="Add Files",
+            icon=ft.Icons.UPLOAD_FILE,
+            style=ft.ButtonStyle(color=ACCENT_COLOR),
+            on_click=handle_upload_reports,
+        )
+        refresh_reports_list()
+
         def close_settings(_: object = None) -> None:
+            nonlocal settings_open
+            settings_open = False
             try:
                 page.pop_dialog()
             except Exception:
                 pass
             page.update()
+
+        def handle_settings_dismiss(_: object = None) -> None:
+            nonlocal settings_open
+            settings_open = False
 
         def handle_save_settings(_: object = None) -> None:
             raw_port = (smtp_port_field.value or "465").strip()
@@ -632,7 +854,7 @@ def main(page: ft.Page) -> None:
             title=ft.Text("Settings", size=17, color=TEXT_COLOR),
             content=ft.Container(
                 width=340,
-                height=400,
+                height=430,
                 content=ft.Column(
                     scroll=ft.ScrollMode.AUTO,
                     spacing=12,
@@ -642,6 +864,21 @@ def main(page: ft.Page) -> None:
                         model_dropdown,
                         profile_field,
                         goal_field,
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text(
+                                    "Body Reports (PDF / Images)",
+                                    size=13,
+                                    weight=ft.FontWeight.W_500,
+                                    color=ACCENT_COLOR,
+                                ),
+                                ft.Row(spacing=2, controls=[reanalyze_btn, upload_reports_btn]),
+                            ],
+                        ),
+                        reports_status,
+                        reports_list_col,
                         ft.Divider(height=1, color=BORDER_COLOR),
                         ft.Text("Optional Email (SMTP)", size=13, weight=ft.FontWeight.W_500, color=MUTED_COLOR),
                         smtp_user_field,
@@ -665,6 +902,7 @@ def main(page: ft.Page) -> None:
                 ),
             ],
             actions_alignment=ft.MainAxisAlignment.END,
+            on_dismiss=handle_settings_dismiss,
         )
         page.show_dialog(dialog)
         page.update()
@@ -686,12 +924,14 @@ def main(page: ft.Page) -> None:
             return
 
         expected_mode = determine_summary_mode(current_date)
+        reports_context = report_store.build_reports_context()
         summary_stale = is_summary_stale(
             day_page,
             current_summary,
             expected_mode=expected_mode,
             fitness_goal=settings.fitness_goal,
             body_profile=settings.body_profile,
+            reports_context=reports_context,
         )
         needs_auto_regen = summary_stale and bool(settings.gemini_api_key.strip())
 
@@ -795,6 +1035,7 @@ def main(page: ft.Page) -> None:
             try:
                 latest_page = store.load_page(current_date)
                 photo_paths = [store.photo_path(current_date, fn) for fn in latest_page.photos]
+                reports_context = report_store.build_reports_context()
                 result = await summarize_day(
                     latest_settings.gemini_api_key,
                     latest_settings.gemini_model,
@@ -802,6 +1043,7 @@ def main(page: ft.Page) -> None:
                     photo_paths,
                     fitness_goal=latest_settings.fitness_goal,
                     body_profile=latest_settings.body_profile,
+                    reports_context=reports_context,
                     mode=target_mode,
                 )
                 saved = store.save_summary(
@@ -815,6 +1057,7 @@ def main(page: ft.Page) -> None:
                         latest_page,
                         latest_settings.fitness_goal,
                         latest_settings.body_profile,
+                        reports_context,
                     ),
                 )
                 current_summary = saved
@@ -845,12 +1088,14 @@ def main(page: ft.Page) -> None:
 
             latest_page = store.load_page(current_date)
             expected_email_mode = determine_summary_mode(current_date)
+            reports_context = report_store.build_reports_context()
             needs_refresh = is_summary_stale(
                 latest_page,
                 current_summary,
                 expected_mode=expected_email_mode,
                 fitness_goal=latest_settings.fitness_goal,
                 body_profile=latest_settings.body_profile,
+                reports_context=reports_context,
             )
             if current_summary is None and not needs_refresh:
                 return
@@ -1340,7 +1585,9 @@ def main(page: ft.Page) -> None:
             return
         auto_email_in_flight.add(yesterday_key)
         try:
-            sent_date = await auto_email_previous_day(store, settings_store.load())
+            sent_date = await auto_email_previous_day(
+                store, settings_store.load(), report_store=report_store
+            )
             if sent_date is not None:
                 if sent_date == current_date:
                     refresh_summary_badge()
