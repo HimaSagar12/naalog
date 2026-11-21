@@ -72,10 +72,11 @@ def build_summary_email(
         photo_embeds=photo_embeds or None,
     )
 
+    subject_prefix = "Fitness & Diet Check-in" if summary.mode == "checkin" else "Fitness & Diet"
     msg = EmailMessage()
     msg["From"] = username
     msg["To"] = recipient
-    msg["Subject"] = f"Fitness & Diet — {summary.date}: {summary.title}"
+    msg["Subject"] = f"{subject_prefix} — {summary.date}: {summary.title}"
     msg.set_content(summary.markdown)
     msg.add_alternative(email_html, subtype="html")
 

@@ -7,7 +7,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storage import AppSettings, NoteEntry, PageStore, SettingsStore, resolve_data_dir
+from storage import (
+    AppSettings,
+    DayPage,
+    NoteEntry,
+    PageStore,
+    SettingsStore,
+    compute_page_fingerprint,
+    resolve_data_dir,
+)
 
 
 class PageStoreTests(unittest.TestCase):
@@ -248,6 +256,62 @@ class PageStoreTests(unittest.TestCase):
             [NoteEntry(text="Legacy dinner notes", created_at="2026-11-16T21:15:00+05:30")],
         )
         self.assertEqual(migrated.draft_text, "")
+
+    def test_summary_metadata_mark_emailed_and_fingerprint_stability(self) -> None:
+        date_str = "2026-11-21"
+        draft_page = self.store.save_draft(date_str, "20m run + paneer bowl")
+        fp_draft = compute_page_fingerprint(draft_page, fitness_goal="130g protein")
+        locked_page = self.store.commit_draft(date_str)
+        fp_locked = compute_page_fingerprint(locked_page, fitness_goal="130g protein")
+        self.assertEqual(fp_draft, fp_locked)
+
+        changed_page = self.store.save_draft(date_str, "300ml milk")
+        self.assertNotEqual(fp_locked, compute_page_fingerprint(changed_page, fitness_goal="130g protein"))
+        self.assertNotEqual(fp_locked, compute_page_fingerprint(locked_page, fitness_goal="150g protein"))
+
+        saved = self.store.save_summary(
+            date_str,
+            title="Mid-Day Check-in",
+            markdown="# Check-in\n- Running",
+            html="<html><body>Check-in</body></html>",
+            model="gemini-3.5-flash-lite",
+            mode="checkin",
+            source_hash=fp_locked,
+        )
+        self.assertEqual(saved.mode, "checkin")
+        self.assertEqual(saved.source_hash, fp_locked)
+        self.assertIsNone(saved.emailed_at)
+
+        emailed = self.store.mark_summary_emailed(date_str)
+        self.assertIsNotNone(emailed)
+        assert emailed is not None
+        self.assertIsNotNone(emailed.emailed_at)
+        reloaded = self.store.load_summary(date_str)
+        self.assertEqual(reloaded, emailed)
+
+        # Legacy summary.json without mode/source_hash/emailed_at loads safely
+        legacy_date = "2026-11-15"
+        legacy_dir = self.store.page_dir(legacy_date)
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_dir / "summary.json").write_text(
+            json.dumps(
+                {
+                    "date": legacy_date,
+                    "title": "Rest Day",
+                    "markdown": "# Rest Day",
+                    "html": "<html></html>",
+                    "model": "gemini-3.5-flash-lite",
+                    "generated_at": "2026-11-15T22:00:00+05:30",
+                }
+            ),
+            encoding="utf-8",
+        )
+        legacy_summary = self.store.load_summary(legacy_date)
+        self.assertIsNotNone(legacy_summary)
+        assert legacy_summary is not None
+        self.assertEqual(legacy_summary.mode, "wrapup")
+        self.assertEqual(legacy_summary.source_hash, "")
+        self.assertIsNone(legacy_summary.emailed_at)
 
 
 if __name__ == "__main__":

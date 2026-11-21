@@ -12,7 +12,14 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from camera import open_camera_dialog  # noqa: E402
-from gemini_service import MODEL_OPTIONS, GeminiError, summarize_day  # noqa: E402
+from gemini_service import (  # noqa: E402
+    MODEL_OPTIONS,
+    GeminiError,
+    _entry_time_hint,
+    determine_summary_mode,
+    is_summary_stale,
+    summarize_day,
+)
 from mailer import MailError, send_summary_email  # noqa: E402
 from storage import (  # noqa: E402
     DEFAULT_GEMINI_MODEL,
@@ -21,6 +28,7 @@ from storage import (  # noqa: E402
     DaySummary,
     PageStore,
     SettingsStore,
+    compute_page_fingerprint,
 )
 
 BG_COLOR = "#15171C"
@@ -46,6 +54,72 @@ def _format_date_label(date_str: str) -> str:
     return f"{parsed.strftime('%a, %b')} {parsed.day}, {parsed.year}"
 
 
+async def auto_email_previous_day(
+    store: PageStore,
+    settings: AppSettings,
+    *,
+    today: datetime.date | None = None,
+    summarize_fn: object = summarize_day,
+    send_fn: object = send_summary_email,
+) -> str | None:
+    """Generate (if missing/stale/non-wrapup) and email yesterday's wrap-up once."""
+    if (
+        not settings.gemini_api_key.strip()
+        or not settings.smtp_username.strip()
+        or not settings.smtp_password.strip()
+    ):
+        return None
+
+    target_day = (today or datetime.date.today()) - datetime.timedelta(days=1)
+    yesterday_str = target_day.isoformat()
+    y_page = store.load_page(yesterday_str)
+    photo_paths = [store.photo_path(yesterday_str, fn) for fn in y_page.photos]
+    existing_photos = [p for p in photo_paths if p.is_file()]
+    if not y_page.text.strip() and not existing_photos:
+        return None
+
+    y_summary = store.load_summary(yesterday_str)
+    needs_refresh = is_summary_stale(
+        y_page,
+        y_summary,
+        expected_mode="wrapup",
+        fitness_goal=settings.fitness_goal,
+    )
+    if (
+        y_summary is not None
+        and y_summary.mode == "wrapup"
+        and y_summary.emailed_at
+        and not needs_refresh
+    ):
+        return None
+
+    if needs_refresh:
+        result = await summarize_fn(  # type: ignore[operator]
+            settings.gemini_api_key,
+            settings.gemini_model,
+            y_page,
+            existing_photos,
+            fitness_goal=settings.fitness_goal,
+            mode="wrapup",
+        )
+        y_summary = store.save_summary(
+            yesterday_str,
+            result.title,
+            result.markdown,
+            result.html,
+            result.model,
+            mode=result.mode,
+            source_hash=compute_page_fingerprint(y_page, settings.fitness_goal),
+        )
+
+    if y_summary is None:
+        return None
+
+    await send_fn(settings, y_summary, photo_paths=existing_photos)  # type: ignore[operator]
+    store.mark_summary_emailed(yesterday_str)
+    return yesterday_str
+
+
 def main(page: ft.Page) -> None:
     store = PageStore()
     settings_store = SettingsStore()
@@ -57,6 +131,7 @@ def main(page: ft.Page) -> None:
     editing_field: ft.TextField | None = None
     undo_stack: list[str] = []
     last_draft_snapshot = ""
+    auto_email_in_flight: set[str] = set()
 
     page.title = "Daily Log"
     page.bgcolor = BG_COLOR
@@ -587,12 +662,35 @@ def main(page: ft.Page) -> None:
             show_message("Write some notes or add a photo first.")
             return
 
-        if current_summary is None and not settings_store.load().gemini_api_key.strip():
+        settings = settings_store.load()
+        if current_summary is None and not settings.gemini_api_key.strip():
             open_settings_dialog()
             show_message("Add your Gemini API key in Settings first.")
             return
 
+        expected_mode = determine_summary_mode(current_date)
+        summary_stale = is_summary_stale(
+            day_page,
+            current_summary,
+            expected_mode=expected_mode,
+            fitness_goal=settings.fitness_goal,
+        )
+        needs_auto_regen = summary_stale and bool(settings.gemini_api_key.strip())
+
+        def _mode_heading(mode_name: str) -> str:
+            return "Day Wrap-up" if mode_name == "wrapup" else "Check-in"
+
+        def _loading_text_for(mode_name: str) -> str:
+            if mode_name == "wrapup":
+                return "Generating day wrap-up with Gemini..."
+            return "Checking your day so far with Gemini..."
+
         dialog_open = True
+        dialog_title = ft.Text(
+            f"{_mode_heading(expected_mode if needs_auto_regen or current_summary is None else current_summary.mode)} · {_format_date_label(current_date)}",
+            size=16,
+            color=TEXT_COLOR,
+        )
         body_container = ft.Container(width=340, height=380)
 
         def close_summary(_: object = None) -> None:
@@ -611,7 +709,15 @@ def main(page: ft.Page) -> None:
             dialog_open = False
 
         def render_summary_view(summary: DaySummary) -> None:
-            meta = f"Generated with {summary.model}" if summary.model else ""
+            dialog_title.value = f"{_mode_heading(summary.mode)} · {_format_date_label(current_date)}"
+            mode_label = "Day Wrap-up" if summary.mode == "wrapup" else "Mid-day Check-in"
+            meta_parts = [mode_label]
+            if summary.model:
+                meta_parts.append(summary.model)
+            emailed_hhmm = _entry_time_hint(summary.emailed_at)
+            if emailed_hhmm:
+                meta_parts.append(f"Emailed {emailed_hhmm}")
+            meta = " · ".join(meta_parts)
             body_container.content = ft.Column(
                 scroll=ft.ScrollMode.AUTO,
                 spacing=10,
@@ -627,7 +733,9 @@ def main(page: ft.Page) -> None:
             regen_btn.disabled = False
             email_btn.disabled = False
 
-        def render_loading_view(text: str) -> None:
+        def render_loading_view(text: str, mode_name: str | None = None) -> None:
+            if mode_name:
+                dialog_title.value = f"{_mode_heading(mode_name)} · {_format_date_label(current_date)}"
             body_container.content = ft.Column(
                 alignment=ft.MainAxisAlignment.CENTER,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
@@ -652,28 +760,30 @@ def main(page: ft.Page) -> None:
             regen_btn.disabled = False
             email_btn.disabled = current_summary is None
 
-        async def run_generation() -> None:
+        async def run_generation(mode_override: str | None = None) -> DaySummary | None:
             nonlocal current_summary
-            settings = settings_store.load()
-            if not settings.gemini_api_key.strip():
+            latest_settings = settings_store.load()
+            if not latest_settings.gemini_api_key.strip():
                 close_summary()
                 open_settings_dialog()
                 show_message("Add your Gemini API key in Settings first.")
-                return
+                return None
 
+            target_mode = mode_override or determine_summary_mode(current_date)
             if dialog_open:
-                render_loading_view("Summarizing your day with Gemini...")
+                render_loading_view(_loading_text_for(target_mode), mode_name=target_mode)
                 page.update()
 
             try:
                 latest_page = store.load_page(current_date)
                 photo_paths = [store.photo_path(current_date, fn) for fn in latest_page.photos]
                 result = await summarize_day(
-                    settings.gemini_api_key,
-                    settings.gemini_model,
+                    latest_settings.gemini_api_key,
+                    latest_settings.gemini_model,
                     latest_page,
                     photo_paths,
-                    fitness_goal=settings.fitness_goal,
+                    fitness_goal=latest_settings.fitness_goal,
+                    mode=target_mode,
                 )
                 saved = store.save_summary(
                     current_date,
@@ -681,29 +791,67 @@ def main(page: ft.Page) -> None:
                     result.markdown,
                     result.html,
                     result.model,
+                    mode=result.mode,
+                    source_hash=compute_page_fingerprint(latest_page, latest_settings.fitness_goal),
                 )
                 current_summary = saved
                 refresh_summary_badge()
                 if dialog_open:
                     render_summary_view(saved)
                     page.update()
+                return saved
             except GeminiError as exc:
                 if dialog_open:
                     render_error_view(str(exc))
                     page.update()
+                return None
             except Exception as exc:
                 if dialog_open:
                     render_error_view(f"Could not generate summary: {exc}")
                     page.update()
+                return None
 
         async def handle_email_click(_: object) -> None:
-            if current_summary is None:
-                return
-            settings = settings_store.load()
-            if not settings.smtp_username.strip() or not settings.smtp_password.strip():
+            nonlocal current_summary
+            latest_settings = settings_store.load()
+            if not latest_settings.smtp_username.strip() or not latest_settings.smtp_password.strip():
                 close_summary()
                 open_settings_dialog()
                 show_message("Add email settings in Settings to send emails.")
+                return
+
+            latest_page = store.load_page(current_date)
+            expected_email_mode = determine_summary_mode(current_date)
+            needs_refresh = is_summary_stale(
+                latest_page,
+                current_summary,
+                expected_mode=expected_email_mode,
+                fitness_goal=latest_settings.fitness_goal,
+            )
+            if current_summary is None and not needs_refresh:
+                return
+
+            email_btn.disabled = True
+            regen_btn.disabled = True
+            if needs_refresh:
+                if not latest_settings.gemini_api_key.strip():
+                    email_btn.disabled = current_summary is None
+                    regen_btn.disabled = False
+                    show_message("Add your Gemini API key in Settings first.")
+                    page.update()
+                    return
+                email_btn.content = "Updating..."
+                page.update()
+                refreshed = await run_generation(mode_override=expected_email_mode)
+                if refreshed is None or not dialog_open:
+                    if dialog_open:
+                        email_btn.disabled = current_summary is None
+                        email_btn.content = "Email"
+                        regen_btn.disabled = False
+                        page.update()
+                    return
+
+            if current_summary is None:
                 return
 
             email_btn.disabled = True
@@ -713,13 +861,21 @@ def main(page: ft.Page) -> None:
             try:
                 latest_page = store.load_page(current_date)
                 photo_paths = [store.photo_path(current_date, fn) for fn in latest_page.photos]
-                await send_summary_email(settings, current_summary, photo_paths=photo_paths)
-                show_message("Summary emailed!")
+                await send_summary_email(latest_settings, current_summary, photo_paths=photo_paths)
+                marked = store.mark_summary_emailed(current_date)
+                if marked is not None:
+                    current_summary = marked
+                    if dialog_open:
+                        render_summary_view(current_summary)
+                sent_msg = (
+                    "Day wrap-up emailed!" if current_summary.mode == "wrapup" else "Summary emailed!"
+                )
+                show_message(sent_msg)
             except MailError as exc:
                 show_message(str(exc))
             finally:
                 if dialog_open:
-                    email_btn.disabled = False
+                    email_btn.disabled = current_summary is None
                     email_btn.content = "Email"
                     regen_btn.disabled = False
                     page.update()
@@ -742,15 +898,15 @@ def main(page: ft.Page) -> None:
             on_click=close_summary,
         )
 
-        if current_summary is not None:
+        if not needs_auto_regen and current_summary is not None:
             render_summary_view(current_summary)
         else:
-            render_loading_view("Summarizing your day with Gemini...")
+            render_loading_view(_loading_text_for(expected_mode), mode_name=expected_mode)
 
         dialog = ft.AlertDialog(
             modal=False,
             bgcolor=SURFACE_COLOR,
-            title=ft.Text(f"Summary · {_format_date_label(current_date)}", size=16, color=TEXT_COLOR),
+            title=dialog_title,
             content=body_container,
             actions=[regen_btn, email_btn, close_btn],
             actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -759,7 +915,7 @@ def main(page: ft.Page) -> None:
         page.show_dialog(dialog)
         page.update()
 
-        if current_summary is None:
+        if needs_auto_regen:
             page.run_task(run_generation)
 
     async def handle_camera_click(_: object) -> None:
@@ -1154,13 +1310,35 @@ def main(page: ft.Page) -> None:
         )
     )
 
+    async def run_previous_day_auto_email() -> None:
+        yesterday_key = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+        if yesterday_key in auto_email_in_flight:
+            return
+        auto_email_in_flight.add(yesterday_key)
+        try:
+            sent_date = await auto_email_previous_day(store, settings_store.load())
+            if sent_date is not None:
+                if sent_date == current_date:
+                    refresh_summary_badge()
+                    page.update()
+                show_message(f"Emailed yesterday's wrap-up ({_format_date_label(sent_date)})")
+        except (GeminiError, MailError) as exc:
+            show_message(f"Yesterday's auto-email failed: {exc}")
+        except Exception:
+            pass
+        finally:
+            auto_email_in_flight.discard(yesterday_key)
+
     def on_lifecycle_change(e: ft.AppLifecycleStateChangeEvent) -> None:
         if e.state in _LOCK_LIFECYCLE_STATES:
             lock_current_draft()
+        elif e.state == ft.AppLifecycleState.RESUME:
+            page.run_task(run_previous_day_auto_email)
 
     page.on_app_lifecycle_state_change = on_lifecycle_change
 
     load_date(current_date, auto_lock_existing_draft=True)
+    page.run_task(run_previous_day_auto_email)
 
 
 if __name__ == "__main__":

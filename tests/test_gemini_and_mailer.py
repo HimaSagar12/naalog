@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import smtplib
 import tempfile
@@ -12,7 +13,7 @@ import httpx
 
 import gemini_service
 import mailer
-from storage import AppSettings, DayPage, DaySummary, NoteEntry
+from storage import AppSettings, DayPage, DaySummary, NoteEntry, compute_page_fingerprint
 
 
 class GeminiServiceTests(unittest.TestCase):
@@ -192,6 +193,121 @@ class GeminiServiceTests(unittest.TestCase):
             asyncio.run(_run())
         self.assertEqual(attempts, 1)
 
+    def test_determine_summary_mode_stale_check_and_checkin_prompt(self) -> None:
+        self.assertEqual(
+            gemini_service.determine_summary_mode(
+                "2026-11-20",
+                now=datetime.datetime(2026, 11, 21, 10, 0),
+            ),
+            "wrapup",
+        )
+        self.assertEqual(
+            gemini_service.determine_summary_mode(
+                "2026-11-21",
+                now=datetime.datetime(2026, 11, 21, 23, 29),
+            ),
+            "checkin",
+        )
+        self.assertEqual(
+            gemini_service.determine_summary_mode(
+                "2026-11-21",
+                now=datetime.datetime(2026, 11, 21, 23, 30),
+            ),
+            "wrapup",
+        )
+
+        page = DayPage(date="2026-11-21", text="Oats + 2 eggs", updated_at="2026-11-21T10:00:00")
+        fp = compute_page_fingerprint(page, fitness_goal="130g protein")
+        checkin_summary = DaySummary(
+            date="2026-11-21",
+            title="Morning Check-in",
+            markdown="# Check-in",
+            html="<html></html>",
+            model="gemini-3.5-flash-lite",
+            generated_at="2026-11-21T12:00:00",
+            mode="checkin",
+            source_hash=fp,
+        )
+        self.assertFalse(
+            gemini_service.is_summary_stale(
+                page, checkin_summary, expected_mode="checkin", fitness_goal="130g protein"
+            )
+        )
+        # Past 23:30 cutoff -> upgrades checkin to wrapup
+        self.assertTrue(
+            gemini_service.is_summary_stale(
+                page, checkin_summary, expected_mode="wrapup", fitness_goal="130g protein"
+            )
+        )
+        # Changing content marks checkin stale
+        self.assertTrue(
+            gemini_service.is_summary_stale(
+                DayPage(date="2026-11-21", text="Oats + 2 eggs\n\nLunch dal"),
+                checkin_summary,
+                expected_mode="checkin",
+                fitness_goal="130g protein",
+            )
+        )
+        # Legacy summary without source_hash falls back to updated_at vs generated_at
+        legacy_wrapup = DaySummary(
+            date="2026-11-20",
+            title="Wrap",
+            markdown="# Wrap",
+            html="<html></html>",
+            model="gemini-3.5-flash-lite",
+            generated_at="2026-11-20T22:00:00",
+            mode="wrapup",
+            source_hash="",
+        )
+        self.assertFalse(
+            gemini_service.is_summary_stale(
+                DayPage(date="2026-11-20", text="Run", updated_at="2026-11-20T21:00:00"),
+                legacy_wrapup,
+                expected_mode="wrapup",
+            )
+        )
+        self.assertTrue(
+            gemini_service.is_summary_stale(
+                DayPage(date="2026-11-20", text="Run", updated_at="2026-11-20T23:00:00"),
+                legacy_wrapup,
+                expected_mode="wrapup",
+            )
+        )
+
+        captured_bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [{"type": "text", "text": "# Mid-Day Check-in\n- On track"}],
+                        }
+                    ],
+                },
+            )
+
+        async def _run_checkin() -> gemini_service.SummaryResult:
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as client:
+                return await gemini_service.summarize_day(
+                    "test-key",
+                    "gemini-3.5-flash-lite",
+                    page,
+                    [],
+                    client=client,
+                    now=datetime.datetime(2026, 11, 21, 14, 15),
+                )
+
+        res = asyncio.run(_run_checkin())
+        self.assertEqual(res.mode, "checkin")
+        self.assertEqual(captured_bodies[0]["system_instruction"], gemini_service.CHECKIN_SYSTEM_INSTRUCTION)
+        self.assertIn("Mid-day check-in (current time: 14:15", captured_bodies[0]["input"][0]["text"])
+
 
 class MailerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -252,6 +368,18 @@ class MailerTests(unittest.TestCase):
         self.assertIsNotNone(cid)
         self.assertIn(f'src="cid:{cid[1:-1]}"', html_body)
         self.assertIn("Photo 1 · 07:15", html_body)
+
+        checkin_summary = DaySummary(
+            date="2026-11-21",
+            title="Afternoon Protein",
+            markdown="# Afternoon Protein",
+            html="<html><body><h1>Afternoon Protein</h1></body></html>",
+            model="gemini-3.5-flash-lite",
+            generated_at="2026-11-21T14:00:00+05:30",
+            mode="checkin",
+        )
+        msg_checkin = mailer.build_summary_email(settings_plain, checkin_summary)
+        self.assertEqual(msg_checkin["Subject"], "Fitness & Diet Check-in — 2026-11-21: Afternoon Protein")
 
     def test_send_summary_email_uses_ssl_and_starttls_and_validates_creds(self) -> None:
         with self.assertRaises(mailer.MailError):

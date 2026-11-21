@@ -11,7 +11,9 @@ from typing import Any
 
 import httpx
 
-from storage import DEFAULT_GEMINI_MODEL, DayPage
+from storage import DEFAULT_GEMINI_MODEL, DayPage, DaySummary, compute_page_fingerprint
+
+WRAPUP_CUTOFF_TIME = datetime.time(23, 30)
 
 INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
 FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
@@ -60,6 +62,32 @@ Output format (clean Markdown, omitting any section with no logged data):
 5. `## Coaching Takeaways`
    - 2–3 brief, practical, zero-judgment observations tied directly to today's log (e.g., protein vs training load, meal timing/recovery, and 1 concrete tweak for tomorrow)."""
 
+CHECKIN_SYSTEM_INSTRUCTION = """You are a calm, practical Fitness & Diet Analyst giving an in-progress mid-day check-in from today's notes and photos so far.
+Tone: factual, clear, concise, and zero-judgment (no preachy lectures, no guilt, no hype).
+
+How to interpret inputs:
+- Combine typed notes with every attached photo so far: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract exact distance, duration, pace, heart rate, steps, calories burned), and meal photos.
+- For meal photos, recognize everyday and Indian/regional home-cooked foods accurately, estimate portions sensibly, and group meals using the photo or note timestamps (Breakfast, Lunch, Snacks, etc.).
+- Never invent workouts, numbers, or foods not present in the notes or photos. Mark visual calorie/protein/macro estimates with `~`.
+- Compare intake and activity *so far today* against the user's Fitness & Diet Goal (if provided) and highlight what remains for the rest of today.
+
+Output format (clean Markdown, omitting any section with no logged data):
+1. First line must be one focused title: `# <Short Check-in Title>` (for example `# Morning Run & Mid-Day Check-in` or `# Protein Check-in After Lunch`).
+2. `## So Far Today`
+   - Short scannable bullets covering **Training So Far**, **Activity / Steps**, **Est. Nutrition So Far** (`~kcal`, `~protein` if food logged), and **Remaining Gap** toward today's target (especially protein/calories if a goal is set).
+3. `## Workout So Far` *(omit if no training/activity logged)*
+   - For strength/resistance exercises, include a Markdown table:
+     | Exercise | Sets × Reps | Weight / Notes |
+     | --- | --- | --- |
+   - For cardio, steps, or watch screenshots, add concise metric bullets below (or instead of) the table.
+4. `## Meals So Far` *(omit if no food/drinks/supplements logged)*
+   - Include a Markdown table:
+     | Meal / Time | Food & Portion | Est. Calories & Protein |
+     | --- | --- | --- |
+   - Follow with a brief **Est. Totals So Far** bullet (`~kcal · ~protein · ~carbs · ~fat`) plus hydration or supplements if mentioned.
+5. `## For the Rest of Today`
+   - 2–3 practical, low-friction ideas for the rest of today (e.g., an easy dinner or snack protein target to close any gap, hydration, or evening recovery — NOT "for tomorrow")."""
+
 
 class GeminiError(Exception):
     """Raised when Gemini fails to generate a daily summary."""
@@ -71,6 +99,47 @@ class SummaryResult:
     markdown: str
     html: str
     model: str
+    mode: str = "wrapup"
+
+
+def determine_summary_mode(
+    page_date: str,
+    now: datetime.datetime | None = None,
+) -> str:
+    """Return 'wrapup' for past dates or today at/after 23:30, else 'checkin'."""
+    current = now or datetime.datetime.now().astimezone()
+    today_str = current.date().isoformat()
+    if page_date < today_str:
+        return "wrapup"
+    if page_date == today_str and current.timetz().replace(tzinfo=None) >= WRAPUP_CUTOFF_TIME:
+        return "wrapup"
+    return "checkin"
+
+
+def is_summary_stale(
+    day_page: DayPage,
+    summary: DaySummary | None,
+    *,
+    expected_mode: str,
+    fitness_goal: str = "",
+) -> bool:
+    """Return True when summary is missing, needs wrap-up upgrade, or content changed."""
+    if summary is None:
+        return True
+    if expected_mode == "wrapup" and summary.mode != "wrapup":
+        return True
+    if summary.source_hash:
+        return summary.source_hash != compute_page_fingerprint(day_page, fitness_goal)
+    if not day_page.updated_at:
+        return False
+    if not summary.generated_at:
+        return True
+    try:
+        updated_dt = datetime.datetime.fromisoformat(day_page.updated_at)
+        generated_dt = datetime.datetime.fromisoformat(summary.generated_at)
+        return updated_dt > generated_dt
+    except ValueError:
+        return True
 
 
 def _photo_time_hint(filename: str) -> str:
@@ -127,14 +196,26 @@ def build_multimodal_input(
     photo_paths: list[Path],
     uploaded_uris: dict[Path, tuple[str, str]] | None = None,
     fitness_goal: str = "",
+    *,
+    mode: str = "wrapup",
+    current_time_str: str = "",
 ) -> list[dict[str, Any]]:
     """Build the Gemini Interactions API input blocks for a single day's log."""
     notes = _format_notes_for_prompt(day_page)
     goal_line = f"Fitness & Diet Goal: {fitness_goal.strip()}\n\n" if fitness_goal.strip() else ""
+    if mode == "checkin":
+        time_note = (
+            f" (current time: {current_time_str} — day still in progress)"
+            if current_time_str
+            else " (day still in progress)"
+        )
+        mode_line = f"Report type: Mid-day check-in{time_note}\n"
+    else:
+        mode_line = "Report type: End-of-day wrap-up (complete day summary)\n"
     blocks: list[dict[str, Any]] = [
         {
             "type": "text",
-            "text": f"Date: {_format_long_date(day_page.date)}\n\n{goal_line}Daily notes:\n{notes}",
+            "text": f"Date: {_format_long_date(day_page.date)}\n{mode_line}\n{goal_line}Daily notes:\n{notes}",
         }
     ]
     existing = [p for p in photo_paths if p.is_file()]
@@ -443,6 +524,9 @@ async def summarize_day(
     client: httpx.AsyncClient | None = None,
     sleep_fn: Any = asyncio.sleep,
     fitness_goal: str = "",
+    *,
+    mode: str | None = None,
+    now: datetime.datetime | None = None,
 ) -> SummaryResult:
     """Summarize a day's text notes and photos using the Gemini Interactions API."""
     clean_key = api_key.strip()
@@ -452,6 +536,13 @@ async def summarize_day(
     existing_photos = [p for p in photo_paths if p.is_file()]
     if not day_page.text.strip() and not existing_photos:
         raise GeminiError("Nothing to summarize yet — add some notes or a photo first.")
+
+    current_dt = now or datetime.datetime.now().astimezone()
+    resolved_mode = (
+        mode if mode in ("checkin", "wrapup") else determine_summary_mode(day_page.date, now=current_dt)
+    )
+    system_prompt = CHECKIN_SYSTEM_INSTRUCTION if resolved_mode == "checkin" else SYSTEM_INSTRUCTION
+    current_time_str = f"{current_dt.hour:02d}:{current_dt.minute:02d}" if resolved_mode == "checkin" else ""
 
     headers = {
         "x-goog-api-key": clean_key,
@@ -476,6 +567,8 @@ async def summarize_day(
             existing_photos,
             uploaded_uris=uploaded_uris,
             fitness_goal=fitness_goal,
+            mode=resolved_mode,
+            current_time_str=current_time_str,
         )
         candidates = _candidate_models(model)
         last_error = "Gemini could not generate a summary right now. Please try again."
@@ -483,7 +576,7 @@ async def summarize_day(
         for candidate in candidates:
             body: dict[str, Any] = {
                 "model": candidate,
-                "system_instruction": SYSTEM_INSTRUCTION,
+                "system_instruction": system_prompt,
                 "input": input_blocks,
                 "store": False,
             }
@@ -550,6 +643,7 @@ async def summarize_day(
                     markdown=markdown_text,
                     html=html_text,
                     model=candidate,
+                    mode=resolved_mode,
                 )
 
         raise GeminiError(last_error)

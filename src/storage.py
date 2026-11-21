@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -147,6 +148,20 @@ class DayPage:
     draft_text: str = ""
 
 
+def compute_page_fingerprint(day_page: DayPage, fitness_goal: str = "") -> str:
+    """Return a stable content hash so locking a draft does not falsely mark summaries stale."""
+    payload = json.dumps(
+        {
+            "text": day_page.text.strip(),
+            "photos": list(day_page.photos),
+            "goal": fitness_goal.strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 @dataclass(slots=True)
 class DaySummary:
     date: str
@@ -155,6 +170,9 @@ class DaySummary:
     html: str
     model: str
     generated_at: str
+    mode: str = "wrapup"
+    source_hash: str = ""
+    emailed_at: str | None = None
 
 
 @dataclass(slots=True)
@@ -449,6 +467,10 @@ class PageStore:
         html = data.get("html")
         model = data.get("model")
         generated_at = data.get("generated_at")
+        raw_mode = data.get("mode")
+        mode = "checkin" if raw_mode == "checkin" else "wrapup"
+        source_hash = data.get("source_hash")
+        emailed_at = data.get("emailed_at")
         return DaySummary(
             date=valid_date,
             title=title if isinstance(title, str) and title else "Daily Summary",
@@ -456,6 +478,9 @@ class PageStore:
             html=html if isinstance(html, str) else "",
             model=model if isinstance(model, str) else "",
             generated_at=generated_at if isinstance(generated_at, str) else "",
+            mode=mode,
+            source_hash=source_hash if isinstance(source_hash, str) else "",
+            emailed_at=emailed_at if isinstance(emailed_at, str) and emailed_at else None,
         )
 
     def save_summary(
@@ -465,9 +490,14 @@ class PageStore:
         markdown: str,
         html: str,
         model: str,
+        *,
+        mode: str = "wrapup",
+        source_hash: str = "",
+        emailed_at: str | None = None,
     ) -> DaySummary:
         valid_date = self.validate_date(date_str)
         generated_at = _now_iso()
+        normalized_mode = "checkin" if mode == "checkin" else "wrapup"
         summary = DaySummary(
             date=valid_date,
             title=title,
@@ -475,6 +505,9 @@ class PageStore:
             html=html,
             model=model,
             generated_at=generated_at,
+            mode=normalized_mode,
+            source_hash=source_hash,
+            emailed_at=emailed_at,
         )
         _atomic_write_text(
             self.summary_json_path(valid_date),
@@ -483,6 +516,28 @@ class PageStore:
         _atomic_write_text(self.summary_md_path(valid_date), markdown)
         _atomic_write_text(self.summary_html_path(valid_date), html)
         return summary
+
+    def mark_summary_emailed(self, date_str: str) -> DaySummary | None:
+        valid_date = self.validate_date(date_str)
+        existing = self.load_summary(valid_date)
+        if existing is None:
+            return None
+        updated = DaySummary(
+            date=existing.date,
+            title=existing.title,
+            markdown=existing.markdown,
+            html=existing.html,
+            model=existing.model,
+            generated_at=existing.generated_at,
+            mode=existing.mode,
+            source_hash=existing.source_hash,
+            emailed_at=_now_iso(),
+        )
+        _atomic_write_text(
+            self.summary_json_path(valid_date),
+            json.dumps(asdict(updated), indent=2, ensure_ascii=False) + "\n",
+        )
+        return updated
 
     @staticmethod
     def _make_snippet(text: str, max_len: int = 70) -> str:

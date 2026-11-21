@@ -12,7 +12,8 @@ import flet as ft
 
 import camera
 import main
-from storage import PageStore, SettingsStore
+from gemini_service import SummaryResult
+from storage import AppSettings, PageStore, SettingsStore, compute_page_fingerprint
 
 
 class _FakeFuture:
@@ -33,6 +34,7 @@ class _FakePage:
         self.controls: list[object] = []
         self.dialogs: list[object] = []
         self.on_app_lifecycle_state_change = None
+        self.scheduled_tasks: list[str] = []
 
     def add(self, *controls: object) -> None:
         self.controls.extend(controls)
@@ -47,6 +49,7 @@ class _FakePage:
         return self.dialogs.pop() if self.dialogs else None
 
     def run_task(self, handler, *args, **kwargs) -> _FakeFuture:
+        self.scheduled_tasks.append(getattr(handler, "__name__", str(handler)))
         coro = handler(*args, **kwargs)
         coro.close()
         return _FakeFuture()
@@ -341,6 +344,167 @@ class UISmokeTests(unittest.TestCase):
                 [d.content.content.value for d in restarted_col.controls],
                 ["10:00 Oats + berries", "19:30 Evening walk"],
             )
+
+    def test_previous_day_auto_email_and_stale_summary_guard(self) -> None:
+        store = PageStore(self.data_dir)
+        today_date = datetime.date(2026, 11, 21)
+        yesterday_str = "2026-11-20"
+        today_str = datetime.date.today().isoformat()
+
+        # Missing credentials or empty yesterday -> no calls
+        summarize_calls: list[dict] = []
+        send_calls: list[dict] = []
+
+        async def fake_summarize(api_key, model, page, photos, fitness_goal="", mode=None):
+            summarize_calls.append({"date": page.date, "mode": mode, "text": page.text})
+            return SummaryResult(
+                title="Evening Wrap",
+                markdown=f"# Evening Wrap\n\n{page.text}",
+                html=f"<h1>Evening Wrap</h1><p>{page.text}</p>",
+                model=model,
+                mode=mode or "wrapup",
+            )
+
+        async def fake_send(settings, summary, photo_paths=None):
+            send_calls.append({"date": summary.date, "mode": summary.mode, "title": summary.title})
+
+        incomplete_settings = AppSettings(gemini_api_key="k", smtp_username="", smtp_password="")
+        self.assertIsNone(
+            asyncio.run(
+                main.auto_email_previous_day(
+                    store,
+                    incomplete_settings,
+                    today=today_date,
+                    summarize_fn=fake_summarize,
+                    send_fn=fake_send,
+                )
+            )
+        )
+
+        full_settings = AppSettings(
+            gemini_api_key="demo-key",
+            gemini_model="gemini-3.5-flash-lite",
+            fitness_goal="130g protein",
+            smtp_username="me@gmail.com",
+            smtp_password="app-password",
+        )
+        # Empty yesterday -> returns None
+        self.assertIsNone(
+            asyncio.run(
+                main.auto_email_previous_day(
+                    store,
+                    full_settings,
+                    today=today_date,
+                    summarize_fn=fake_summarize,
+                    send_fn=fake_send,
+                )
+            )
+        )
+        self.assertEqual(summarize_calls, [])
+        self.assertEqual(send_calls, [])
+
+        # Populated yesterday with afternoon checkin already saved -> upgrades to wrapup and emails
+        y_page = store.commit_draft(yesterday_str, "Breakfast: eggs\nDinner: paneer")
+        y_fp = compute_page_fingerprint(y_page, full_settings.fitness_goal)
+        store.save_summary(
+            yesterday_str,
+            title="Mid-Day Check-in",
+            markdown="# Check-in",
+            html="<h1>Check-in</h1>",
+            model="gemini-3.5-flash-lite",
+            mode="checkin",
+            source_hash=y_fp,
+            emailed_at="2026-11-20T14:00:00+05:30",
+        )
+
+        sent = asyncio.run(
+            main.auto_email_previous_day(
+                store,
+                full_settings,
+                today=today_date,
+                summarize_fn=fake_summarize,
+                send_fn=fake_send,
+            )
+        )
+        self.assertEqual(sent, yesterday_str)
+        self.assertEqual(len(summarize_calls), 1)
+        self.assertEqual(summarize_calls[0]["mode"], "wrapup")
+        self.assertEqual(len(send_calls), 1)
+        self.assertEqual(send_calls[0]["mode"], "wrapup")
+        saved_summary = store.load_summary(yesterday_str)
+        self.assertIsNotNone(saved_summary)
+        assert saved_summary is not None
+        self.assertEqual(saved_summary.mode, "wrapup")
+        self.assertIsNotNone(saved_summary.emailed_at)
+
+        # Second call skips duplicate email
+        second = asyncio.run(
+            main.auto_email_previous_day(
+                store,
+                full_settings,
+                today=today_date,
+                summarize_fn=fake_summarize,
+                send_fn=fake_send,
+            )
+        )
+        self.assertIsNone(second)
+        self.assertEqual(len(summarize_calls), 1)
+        self.assertEqual(len(send_calls), 1)
+
+        # Adding late entry to yesterday triggers fresh wrap-up + email on next open
+        store.commit_draft(yesterday_str, "Late walk 20m")
+        third = asyncio.run(
+            main.auto_email_previous_day(
+                store,
+                full_settings,
+                today=today_date,
+                summarize_fn=fake_summarize,
+                send_fn=fake_send,
+            )
+        )
+        self.assertEqual(third, yesterday_str)
+        self.assertEqual(len(summarize_calls), 2)
+        self.assertEqual(len(send_calls), 2)
+
+        # UI stale-summary guard triggers regeneration when notes changed after prior summary
+        SettingsStore(self.data_dir).save(full_settings)
+        today_page = store.commit_draft(today_str, "Morning oats")
+        store.save_summary(
+            today_str,
+            title="Oats",
+            markdown="# Oats",
+            html="<h1>Oats</h1>",
+            model="gemini-3.5-flash-lite",
+            mode="wrapup",
+            source_hash=compute_page_fingerprint(today_page, full_settings.fitness_goal),
+        )
+        fake_page = _FakePage()
+        with mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": str(self.data_dir)}):
+            main.main(fake_page)
+            self.assertIn("run_previous_day_auto_email", fake_page.scheduled_tasks)
+            all_controls: list[object] = []
+            for ctrl in fake_page.controls:
+                all_controls.extend(_walk_controls(ctrl))
+            summary_btn = _find_bar_button(all_controls, "Summary")
+            draft_field = next(c for c in all_controls if isinstance(c, ft.TextField))
+
+            # Unchanged -> renders saved summary immediately without calling Gemini
+            fake_page.scheduled_tasks.clear()
+            summary_btn.on_click(None)
+            self.assertEqual(fake_page.scheduled_tasks, [])
+            summary_dlg = fake_page.dialogs[-1]
+            self.assertTrue(any(isinstance(c, ft.Markdown) for c in _walk_controls(summary_dlg)))
+            summary_dlg.actions[2].on_click(None)
+
+            # Edit notes after summary -> opening Summary detects stale fingerprint and regenerates
+            draft_field.value = "Evening whey + walk"
+            draft_field.on_change(None)
+            fake_page.scheduled_tasks.clear()
+            summary_btn.on_click(None)
+            self.assertIn("run_generation", fake_page.scheduled_tasks)
+            stale_dlg = fake_page.dialogs[-1]
+            self.assertTrue(any(isinstance(c, ft.ProgressRing) for c in _walk_controls(stale_dlg)))
+            stale_dlg.actions[2].on_click(None)
 
     def test_camera_dialog_constructs_and_handles_missing_camera(self) -> None:
         fake_page = _FakePage()
