@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import smtplib
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import httpx
+
+import gemini_service
+import mailer
+from storage import AppSettings, DayPage, DaySummary
+
+
+class GeminiServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_photo_time_hint_and_multimodal_input(self) -> None:
+        self.assertEqual(gemini_service._photo_time_hint("20261121_131542_abc123.jpg"), "13:15")
+        self.assertEqual(gemini_service._photo_time_hint("plain.png"), "")
+
+        img = self.root / "20261121_083010_ab12cd.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        page = DayPage(date="2026-11-21", text="5km morning run")
+
+        blocks = gemini_service.build_multimodal_input(page, [img])
+        self.assertEqual(blocks[0]["type"], "text")
+        self.assertIn("5km morning run", str(blocks[0]["text"]))
+        self.assertIn("added around 08:30", str(blocks[1]["text"]))
+        self.assertEqual(blocks[2]["type"], "image")
+        self.assertEqual(blocks[2]["mime_type"], "image/png")
+
+    def test_extract_output_text_and_render_html_escaping(self) -> None:
+        payload = {
+            "status": "completed",
+            "steps": [
+                {"type": "thought", "signature": "abc"},
+                {
+                    "type": "model_output",
+                    "content": [{"type": "text", "text": "# Run & Lunch\n\n## Cardio\n- 5 km in **28m**\n"}],
+                },
+            ],
+        }
+        md = gemini_service.extract_output_text(payload)
+        self.assertTrue(md.startswith("# Run & Lunch"))
+
+        html_doc = gemini_service.render_summary_html(
+            "2026-11-21",
+            "Run <script>alert(1)</script>",
+            "# Run <script>\n\n- **5 km** *easy* `zone 2`",
+        )
+        self.assertIn("&lt;script&gt;", html_doc)
+        self.assertNotIn("<script>alert(1)</script>", html_doc)
+        self.assertIn("<strong>5 km</strong>", html_doc)
+        self.assertIn("<em>easy</em>", html_doc)
+        self.assertIn("<code>zone 2</code>", html_doc)
+
+    def test_summarize_day_happy_path(self) -> None:
+        img = self.root / "20261121_120000_aaaaaa.jpg"
+        img.write_bytes(b"\xff\xd8\xff\xe0jpg")
+        page = DayPage(date="2026-11-21", text="Bench press 60kg 3x8")
+        captured_bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.headers.get("x-goog-api-key"), "test-key")
+            self.assertEqual(request.headers.get("Api-Revision"), gemini_service.API_REVISION)
+            body = json.loads(request.content.decode("utf-8"))
+            captured_bodies.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": "# Push Day\n\n## Workouts & Activity\n- Bench press: 60 kg, 3x8\n",
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+
+        async def _run() -> gemini_service.SummaryResult:
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as client:
+                return await gemini_service.summarize_day(
+                    "test-key", "gemini-3.5-flash-lite", page, [img], client=client
+                )
+
+        res = asyncio.run(_run())
+        self.assertEqual(res.title, "Push Day")
+        self.assertEqual(res.model, "gemini-3.5-flash-lite")
+        self.assertIn("Bench press", res.markdown)
+        self.assertIn("<h1>Push Day</h1>", res.html)
+        self.assertFalse(captured_bodies[0]["store"])
+
+    def test_summarize_day_retries_503_and_falls_back_on_404(self) -> None:
+        page = DayPage(date="2026-11-21", text="20m walk")
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            model = body["model"]
+            calls.append(model)
+            if model == "gemini-4-hydrogen":
+                return httpx.Response(503, json={"error": {"message": "busy"}})
+            if len([m for m in calls if m == "gemini-3.5-flash-lite"]) == 1:
+                return httpx.Response(503, json={"error": {"message": "retry once"}})
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "steps": [{"type": "model_output", "content": [{"type": "text", "text": "# Walk\n- 20m walk"}]}],
+                },
+            )
+
+        async def noop_sleep(_: float) -> None:
+            return None
+
+        async def _run() -> gemini_service.SummaryResult:
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as client:
+                return await gemini_service.summarize_day(
+                    "test-key", "gemini-4-hydrogen", page, [], client=client, sleep_fn=noop_sleep
+                )
+
+        res = asyncio.run(_run())
+        self.assertEqual(res.model, "gemini-3.5-flash-lite")
+        self.assertEqual(calls, ["gemini-4-hydrogen"] * 3 + ["gemini-3.5-flash-lite"] * 2)
+
+    def test_summarize_day_auth_failure_does_not_retry(self) -> None:
+        page = DayPage(date="2026-11-21", text="Walk")
+        attempts = 0
+
+        def handler(_: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(403, json={"error": {"message": "invalid key"}})
+
+        async def _run() -> None:
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as client:
+                await gemini_service.summarize_day("bad-key", "gemini-3.5-flash-lite", page, [], client=client)
+
+        with self.assertRaises(gemini_service.GeminiError):
+            asyncio.run(_run())
+        self.assertEqual(attempts, 1)
+
+
+class MailerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.summary = DaySummary(
+            date="2026-11-21",
+            title="Easy 5K",
+            markdown="# Easy 5K\n\n- 5 km jog",
+            html="<html><body><h1>Easy 5K</h1></body></html>",
+            model="gemini-3.5-flash-lite",
+            generated_at="2026-11-21T12:00:00+05:30",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_build_summary_email_with_and_without_attachments(self) -> None:
+        photo = self.root / "run.jpg"
+        photo.write_bytes(b"jpeg-bytes")
+
+        settings_plain = AppSettings(
+            smtp_host="smtp.gmail.com",
+            smtp_port=465,
+            smtp_username="me@gmail.com",
+            smtp_password="app-password",
+            recipient_email="",
+            attach_photos_to_email=False,
+        )
+        msg_plain = mailer.build_summary_email(settings_plain, self.summary, [photo])
+        self.assertEqual(msg_plain["To"], "me@gmail.com")
+        self.assertEqual(msg_plain["Subject"], "Daily Log — 2026-11-21: Easy 5K")
+        self.assertEqual(list(msg_plain.iter_attachments()), [])
+
+        settings_with_photo = AppSettings(
+            smtp_host="smtp.gmail.com",
+            smtp_port=587,
+            smtp_username="me@gmail.com",
+            smtp_password="app-password",
+            recipient_email="dest@gmail.com",
+            attach_photos_to_email=True,
+        )
+        msg_att = mailer.build_summary_email(settings_with_photo, self.summary, [photo])
+        self.assertEqual(msg_att["To"], "dest@gmail.com")
+        attachments = list(msg_att.iter_attachments())
+        self.assertEqual(len(attachments), 1)
+        self.assertEqual(attachments[0].get_filename(), "run.jpg")
+
+    def test_send_summary_email_uses_ssl_and_starttls_and_validates_creds(self) -> None:
+        with self.assertRaises(mailer.MailError):
+            asyncio.run(mailer.send_summary_email(AppSettings(), self.summary))
+
+        ssl_settings = AppSettings(
+            smtp_host="smtp.gmail.com",
+            smtp_port=465,
+            smtp_username="me@gmail.com",
+            smtp_password="secret",
+        )
+        with mock.patch("smtplib.SMTP_SSL") as ssl_cls:
+            asyncio.run(mailer.send_summary_email(ssl_settings, self.summary))
+            server = ssl_cls.return_value.__enter__.return_value
+            server.login.assert_called_once_with("me@gmail.com", "secret")
+            server.send_message.assert_called_once()
+
+        tls_settings = AppSettings(
+            smtp_host="smtp.gmail.com",
+            smtp_port=587,
+            smtp_username="me@gmail.com",
+            smtp_password="wrong",
+        )
+        with mock.patch("smtplib.SMTP") as smtp_cls:
+            smtp_cls.return_value.__enter__.return_value.login.side_effect = smtplib.SMTPAuthenticationError(
+                535, b"Bad creds"
+            )
+            with self.assertRaises(mailer.MailError):
+                asyncio.run(mailer.send_summary_email(tls_settings, self.summary))
+
+
+if __name__ == "__main__":
+    unittest.main()

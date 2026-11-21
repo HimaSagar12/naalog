@@ -12,7 +12,7 @@ import flet as ft
 
 import camera
 import main
-from storage import PageStore
+from storage import PageStore, SettingsStore
 
 
 class _FakeFuture:
@@ -73,6 +73,15 @@ def _walk_controls(root: object) -> list[object]:
     return found
 
 
+def _find_bar_button(all_controls: list[object], label: str) -> ft.Container:
+    for ctrl in all_controls:
+        if isinstance(ctrl, ft.Container) and isinstance(ctrl.content, ft.Column) and ctrl.on_click is not None:
+            texts = [c for c in ctrl.content.controls if isinstance(c, ft.Text)]
+            if texts and texts[0].value == label:
+                return ctrl
+    raise AssertionError(f"Bottom bar button {label!r} not found")
+
+
 class UISmokeTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -89,7 +98,7 @@ class UISmokeTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": str(self.data_dir)}):
             main.main(fake_page)
 
-            all_controls = []
+            all_controls: list[object] = []
             for ctrl in fake_page.controls:
                 all_controls.extend(_walk_controls(ctrl))
 
@@ -100,14 +109,17 @@ class UISmokeTests(unittest.TestCase):
             self.assertTrue(notes_field.expand)
             self.assertTrue(notes_field.fit_parent_size)
 
-            buttons = [c for c in all_controls if isinstance(c, ft.FilledTonalButton)]
-            pages_btn = next(b for b in buttons if b.content == "Pages")
-            photos_btn = next(b for b in buttons if b.content == "Photos")
+            pages_btn = _find_bar_button(all_controls, "Pages")
+            photos_btn = _find_bar_button(all_controls, "Photos")
+            summary_btn = _find_bar_button(all_controls, "Summary")
             prev_btn = next(
                 c for c in all_controls if isinstance(c, ft.IconButton) and c.tooltip == "Previous day"
             )
             next_btn = next(
                 c for c in all_controls if isinstance(c, ft.IconButton) and c.tooltip == "Next day"
+            )
+            settings_btn = next(
+                c for c in all_controls if isinstance(c, ft.IconButton) and c.tooltip == "Settings"
             )
             date_pill = next(
                 c
@@ -117,10 +129,27 @@ class UISmokeTests(unittest.TestCase):
                 and c.content.value == expected_label
             )
 
+            # Empty summary triggers calm SnackBar
+            summary_btn.on_click(None)
+            self.assertIsInstance(fake_page.dialogs[-1], ft.SnackBar)
+            fake_page.pop_dialog()
+
             # Empty pages dialog opens and closes cleanly
             pages_btn.on_click(None)
             self.assertIsInstance(fake_page.dialogs[-1], ft.AlertDialog)
             fake_page.dialogs[-1].actions[0].on_click(None)
+
+            # Settings dialog opens and persists values
+            settings_btn.on_click(None)
+            settings_dlg = fake_page.dialogs[-1]
+            self.assertIsInstance(settings_dlg, ft.AlertDialog)
+            dlg_controls = _walk_controls(settings_dlg)
+            api_field = next(
+                c for c in dlg_controls if isinstance(c, ft.TextField) and c.label == "Gemini API Key"
+            )
+            api_field.value = "demo-api-key"
+            settings_dlg.actions[1].on_click(None)  # Save
+            self.assertEqual(SettingsStore(self.data_dir).load().gemini_api_key, "demo-api-key")
 
             # Typing + switching dates flushes pending text and reloads it
             notes_field.value = "20m jog\nStretch"
@@ -138,11 +167,26 @@ class UISmokeTests(unittest.TestCase):
             # Photo thumbnails render and open preview dialog cleanly
             store = PageStore(self.data_dir)
             store.add_photo_bytes(today_str, b"fake-jpeg", ext=".jpg")
+            store.save_summary(
+                today_str,
+                title="Morning Jog",
+                markdown="# Morning Jog\n\n- 20m jog\n- Stretch",
+                html="<html><body><h1>Morning Jog</h1></body></html>",
+                model="gemini-3.5-flash-lite",
+            )
             prev_btn.on_click(None)
             next_btn.on_click(None)
-            self.assertEqual(photos_btn.content, "Photos (1)")
+            photos_text = next(c for c in photos_btn.content.controls if isinstance(c, ft.Text))
+            self.assertEqual(photos_text.value, "Photos (1)")
 
-            refreshed_controls = []
+            # Summary dialog renders saved Markdown cleanly
+            summary_btn.on_click(None)
+            summary_dlg = fake_page.dialogs[-1]
+            self.assertIsInstance(summary_dlg, ft.AlertDialog)
+            self.assertTrue(any(isinstance(c, ft.Markdown) for c in _walk_controls(summary_dlg)))
+            summary_dlg.actions[2].on_click(None)  # Close
+
+            refreshed_controls: list[object] = []
             for ctrl in fake_page.controls:
                 refreshed_controls.extend(_walk_controls(ctrl))
             thumb = next(
@@ -156,11 +200,13 @@ class UISmokeTests(unittest.TestCase):
             self.assertTrue(any(isinstance(c, ft.Image) for c in _walk_controls(preview_dlg)))
             preview_dlg.actions[1].on_click(None)
 
-            # Populated pages dialog renders a ListTile
+            # Populated pages dialog renders a ListTile with Summary indicator
             pages_btn.on_click(None)
             pages_dlg = fake_page.dialogs[-1]
             self.assertIsInstance(pages_dlg, ft.AlertDialog)
-            self.assertTrue(any(isinstance(c, ft.ListTile) for c in _walk_controls(pages_dlg)))
+            tiles = [c for c in _walk_controls(pages_dlg) if isinstance(c, ft.ListTile)]
+            self.assertEqual(len(tiles), 1)
+            self.assertIn("Summary", tiles[0].subtitle.value)
             pages_dlg.actions[0].on_click(None)
 
     def test_camera_dialog_constructs_and_handles_missing_camera(self) -> None:

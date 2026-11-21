@@ -1,7 +1,20 @@
-# Daily Log (v1)
+# Daily Log (v0.2.0)
 
 A calm, distraction-free daily activity and photo log built with Python and [Flet](https://flet.dev).
-Each calendar date has a single page with auto-saved notes and locally stored photos.
+Each calendar date has a single page with auto-saved notes, locally stored photos, on-demand Gemini summaries, and optional on-demand email export.
+
+## Features
+
+- **Single page per date:** Navigate between days with `<` / `>` or tap the date pill to jump anywhere.
+- **Auto-saved notes & local photos:** Notes save automatically (`page.json` + `notes.txt`), and camera/gallery photos are copied locally into `photos/`.
+- **On-demand Gemini summary:** Tap **Summary** whenever you want Gemini to turn your day's notes and photos (meals, workouts, Strava/Fitbit screenshots) into a clean, readable summary and HTML report — nothing runs on a timer.
+- **Optional on-demand email:** Tap **Email** inside the Summary popup when you want to send that day's summary via SMTP (e.g. Gmail App Password).
+
+## Setup (Optional Gemini & Email)
+
+1. Tap the **Settings** gear icon in the top-right corner.
+2. Paste your Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey) and pick your preferred model (default: `gemini-3.5-flash-lite`, with automatic fallback).
+3. *(Optional)* Fill in your SMTP email, App Password, and recipient email if you want to use **Email** from the Summary popup.
 
 ## Run on Desktop (Linux)
 
@@ -15,29 +28,16 @@ Or run in a browser:
 .venv/bin/flet run --web src/main.py
 ```
 
-## Test on Android Phone via Flet Mobile App
-
-Install the **Flet** app from Google Play on your phone (on the same Wi-Fi), then run:
+## Build Android APK
 
 ```bash
-.venv/bin/flet run --android src/main.py
+.venv/bin/flet build apk --build-number 2 --yes
 ```
 
-## Build a Standalone Android APK (later)
+## Where Data Is Stored
 
-Once Flutter and the Android SDK are installed on your machine:
-
-```bash
-.venv/bin/flet build apk
-```
-
-## Where Pages Are Stored
-
-- **Android / packaged Flet app:** stored inside the app's durable data directory (`FLET_APP_STORAGE_DATA`) under `pages/<YYYY-MM-DD>/`.
-- **Local development:** stored in `./local_data/pages/<YYYY-MM-DD>/`, with:
-  - `page.json` (notes, photo list, last updated timestamp)
-  - `notes.txt` (plain-text mirror of the day's notes)
-  - `photos/` (copied images so deleting originals from your gallery won't break saved pages)
+- **Android / packaged Flet app:** stored inside the app's durable private storage (`FLET_APP_STORAGE_DATA`) in `settings.json` and `pages/<YYYY-MM-DD>/`.
+- **Local development:** stored in `./local_data/` (`settings.json` and `pages/<YYYY-MM-DD>/` containing `page.json`, `notes.txt`, `photos/`, and generated `summary.json`, `summary.md`, `summary.html`).
 
 ## Run Tests
 

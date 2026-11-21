@@ -6,14 +6,15 @@ import os
 import re
 import shutil
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 def resolve_data_dir() -> Path:
-    """Return the persistent directory for daily pages.
+    """Return the persistent directory for daily pages and app settings.
 
     Uses Flet's FLET_APP_STORAGE_DATA when running as a packaged app
     (such as on Android), and falls back to ./local_data during local dev.
@@ -22,6 +23,101 @@ def resolve_data_dir() -> Path:
     if env_dir:
         return Path(env_dir)
     return Path(__file__).resolve().parent.parent / "local_data"
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+@dataclass(slots=True)
+class AppSettings:
+    gemini_api_key: str = ""
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 465
+    smtp_username: str = ""
+    smtp_password: str = ""
+    recipient_email: str = ""
+    attach_photos_to_email: bool = False
+
+
+class SettingsStore:
+    """Persists on-device app settings (API key, model, optional SMTP details)."""
+
+    def __init__(self, base_dir: Path | str | None = None) -> None:
+        self.base_dir = Path(base_dir) if base_dir is not None else resolve_data_dir()
+        self.settings_path = self.base_dir / "settings.json"
+
+    def load(self) -> AppSettings:
+        if not self.settings_path.is_file():
+            return AppSettings()
+        try:
+            raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except Exception:
+            return AppSettings()
+        if not isinstance(raw, dict):
+            return AppSettings()
+
+        def _str(key: str, default: str) -> str:
+            val = raw.get(key, default)
+            return val if isinstance(val, str) else default
+
+        port_val = raw.get("smtp_port", 465)
+        try:
+            smtp_port = int(port_val)
+            if not (1 <= smtp_port <= 65535):
+                smtp_port = 465
+        except (TypeError, ValueError):
+            smtp_port = 465
+
+        attach = raw.get("attach_photos_to_email", False)
+        return AppSettings(
+            gemini_api_key=_str("gemini_api_key", ""),
+            gemini_model=_str("gemini_model", DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL,
+            smtp_host=_str("smtp_host", "smtp.gmail.com") or "smtp.gmail.com",
+            smtp_port=smtp_port,
+            smtp_username=_str("smtp_username", ""),
+            smtp_password=_str("smtp_password", ""),
+            recipient_email=_str("recipient_email", ""),
+            attach_photos_to_email=bool(attach),
+        )
+
+    def save(self, settings: AppSettings) -> AppSettings:
+        _atomic_write_text(
+            self.settings_path,
+            json.dumps(asdict(settings), indent=2, ensure_ascii=False) + "\n",
+        )
+        return settings
 
 
 @dataclass(slots=True)
@@ -33,15 +129,26 @@ class DayPage:
 
 
 @dataclass(slots=True)
+class DaySummary:
+    date: str
+    title: str
+    markdown: str
+    html: str
+    model: str
+    generated_at: str
+
+
+@dataclass(slots=True)
 class PageSummary:
     date: str
     snippet: str
     photo_count: int
     updated_at: str | None = None
+    has_summary: bool = False
 
 
 class PageStore:
-    """Stores one folder per date containing notes and copied photo files."""
+    """Stores one folder per date containing notes, copied photos, and summaries."""
 
     def __init__(self, base_dir: Path | str | None = None) -> None:
         self.base_dir = Path(base_dir) if base_dir is not None else resolve_data_dir()
@@ -80,9 +187,14 @@ class PageStore:
     def photo_path(self, date_str: str, filename: str) -> Path:
         return self.photos_dir(date_str) / self._validate_filename(filename)
 
-    @staticmethod
-    def _now_iso() -> str:
-        return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    def summary_json_path(self, date_str: str) -> Path:
+        return self.page_dir(date_str) / "summary.json"
+
+    def summary_md_path(self, date_str: str) -> Path:
+        return self.page_dir(date_str) / "summary.md"
+
+    def summary_html_path(self, date_str: str) -> Path:
+        return self.page_dir(date_str) / "summary.html"
 
     @staticmethod
     def _normalize_ext(ext: str) -> str:
@@ -96,36 +208,6 @@ class PageStore:
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         token = uuid.uuid4().hex[:6]
         return f"{stamp}_{token}{cls._normalize_ext(ext)}"
-
-    @staticmethod
-    def _atomic_write_text(path: Path, content: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                fh.write(content)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, path)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
-
-    @staticmethod
-    def _atomic_write_bytes(path: Path, data: bytes) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            with open(tmp_path, "wb") as fh:
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, path)
-        except Exception:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            raise
 
     def _existing_photos(self, valid_date: str, raw_photos: object) -> list[str]:
         if not isinstance(raw_photos, list):
@@ -160,23 +242,24 @@ class PageStore:
 
     def _save_page_state(self, valid_date: str, text: str, photos: list[str]) -> DayPage:
         pdir = self.page_dir(valid_date)
-        if text.strip() == "" and not photos:
+        has_summary = self.summary_json_path(valid_date).is_file()
+        if text.strip() == "" and not photos and not has_summary:
             if pdir.exists():
                 shutil.rmtree(pdir)
             return DayPage(date=valid_date, text="", photos=[], updated_at=None)
 
-        updated_at = self._now_iso()
+        updated_at = _now_iso()
         payload = {
             "date": valid_date,
             "text": text,
             "photos": list(photos),
             "updated_at": updated_at,
         }
-        self._atomic_write_text(
+        _atomic_write_text(
             pdir / "page.json",
             json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         )
-        self._atomic_write_text(pdir / "notes.txt", text)
+        _atomic_write_text(pdir / "notes.txt", text)
         return DayPage(
             date=valid_date,
             text=text,
@@ -215,7 +298,7 @@ class PageStore:
         valid_date = self.validate_date(date_str)
         filename = self._unique_photo_filename(ext)
         dst = self.photo_path(valid_date, filename)
-        self._atomic_write_bytes(dst, data)
+        _atomic_write_bytes(dst, data)
 
         page = self.load_page(valid_date)
         photos = [*page.photos, filename]
@@ -231,6 +314,59 @@ class PageStore:
         page = self.load_page(valid_date)
         remaining = [item for item in page.photos if item != filename]
         return self._save_page_state(valid_date, page.text, remaining)
+
+    def load_summary(self, date_str: str) -> DaySummary | None:
+        valid_date = self.validate_date(date_str)
+        json_path = self.summary_json_path(valid_date)
+        if not json_path.is_file():
+            return None
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        markdown = data.get("markdown", "")
+        if not isinstance(markdown, str) or not markdown.strip():
+            return None
+        title = data.get("title")
+        html = data.get("html")
+        model = data.get("model")
+        generated_at = data.get("generated_at")
+        return DaySummary(
+            date=valid_date,
+            title=title if isinstance(title, str) and title else "Daily Summary",
+            markdown=markdown,
+            html=html if isinstance(html, str) else "",
+            model=model if isinstance(model, str) else "",
+            generated_at=generated_at if isinstance(generated_at, str) else "",
+        )
+
+    def save_summary(
+        self,
+        date_str: str,
+        title: str,
+        markdown: str,
+        html: str,
+        model: str,
+    ) -> DaySummary:
+        valid_date = self.validate_date(date_str)
+        generated_at = _now_iso()
+        summary = DaySummary(
+            date=valid_date,
+            title=title,
+            markdown=markdown,
+            html=html,
+            model=model,
+            generated_at=generated_at,
+        )
+        _atomic_write_text(
+            self.summary_json_path(valid_date),
+            json.dumps(asdict(summary), indent=2, ensure_ascii=False) + "\n",
+        )
+        _atomic_write_text(self.summary_md_path(valid_date), markdown)
+        _atomic_write_text(self.summary_html_path(valid_date), html)
+        return summary
 
     @staticmethod
     def _make_snippet(text: str, max_len: int = 70) -> str:
@@ -254,7 +390,8 @@ class PageStore:
             except ValueError:
                 continue
             page = self.load_page(valid_date)
-            if page.text.strip() == "" and not page.photos:
+            has_summary = self.summary_json_path(valid_date).is_file()
+            if page.text.strip() == "" and not page.photos and not has_summary:
                 continue
             summaries.append(
                 PageSummary(
@@ -262,6 +399,7 @@ class PageStore:
                     snippet=self._make_snippet(page.text),
                     photo_count=len(page.photos),
                     updated_at=page.updated_at,
+                    has_summary=has_summary,
                 )
             )
         summaries.sort(key=lambda s: s.date, reverse=True)

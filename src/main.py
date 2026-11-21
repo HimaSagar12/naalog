@@ -12,7 +12,16 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from camera import open_camera_dialog  # noqa: E402
-from storage import DayPage, PageStore  # noqa: E402
+from gemini_service import MODEL_OPTIONS, GeminiError, summarize_day  # noqa: E402
+from mailer import MailError, send_summary_email  # noqa: E402
+from storage import (  # noqa: E402
+    DEFAULT_GEMINI_MODEL,
+    AppSettings,
+    DayPage,
+    DaySummary,
+    PageStore,
+    SettingsStore,
+)
 
 BG_COLOR = "#15171C"
 SURFACE_COLOR = "#1C2028"
@@ -30,9 +39,10 @@ def _format_date_label(date_str: str) -> str:
 
 def main(page: ft.Page) -> None:
     store = PageStore()
+    settings_store = SettingsStore()
     current_date = datetime.date.today().isoformat()
     current_page_data = DayPage(date=current_date)
-    save_task: asyncio.Task[None] | None = None
+    save_task: object | None = None
     dirty = False
 
     page.title = "Daily Log"
@@ -45,7 +55,7 @@ def main(page: ft.Page) -> None:
 
     date_text = ft.Text(
         _format_date_label(current_date),
-        size=15,
+        size=14,
         weight=ft.FontWeight.W_500,
         color=TEXT_COLOR,
     )
@@ -58,7 +68,7 @@ def main(page: ft.Page) -> None:
                     content=ft.Text(message, color=TEXT_COLOR),
                     bgcolor=SURFACE_COLOR,
                     behavior=ft.SnackBarBehavior.FLOATING,
-                    duration=2500,
+                    duration=2800,
                 )
             )
             page.update()
@@ -68,6 +78,12 @@ def main(page: ft.Page) -> None:
     def update_today_chip() -> None:
         is_today = current_date == datetime.date.today().isoformat()
         today_chip.visible = not is_today
+
+    def refresh_summary_badge() -> None:
+        has_summary = store.load_summary(current_date) is not None
+        summary_btn.border = ft.Border.all(1, ACCENT_COLOR if has_summary else BORDER_COLOR)
+        summary_icon.color = ACCENT_COLOR if has_summary else TEXT_COLOR
+        summary_label.color = ACCENT_COLOR if has_summary else TEXT_COLOR
 
     def flush_pending_save() -> None:
         nonlocal save_task, dirty
@@ -177,7 +193,7 @@ def main(page: ft.Page) -> None:
             for fname in photos
         ]
         photo_strip.visible = len(photos) > 0
-        photos_btn.content = f"Photos ({len(photos)})" if photos else "Photos"
+        photos_label.value = f"Photos ({len(photos)})" if photos else "Photos"
         page.update()
 
     def load_date(date_str: str) -> None:
@@ -191,6 +207,7 @@ def main(page: ft.Page) -> None:
         notes_field.value = current_page_data.text
         status_text.value = "Saved"
         update_today_chip()
+        refresh_summary_badge()
         refresh_photos()
 
     def step_day(delta_days: int) -> None:
@@ -215,6 +232,349 @@ def main(page: ft.Page) -> None:
         )
         page.show_dialog(picker)
         page.update()
+
+    def open_settings_dialog(_: object = None) -> None:
+        flush_pending_save()
+        current = settings_store.load()
+        selected_model = current.gemini_model or DEFAULT_GEMINI_MODEL
+        model_choices = list(MODEL_OPTIONS)
+        if selected_model not in model_choices:
+            model_choices.append(selected_model)
+
+        api_key_field = ft.TextField(
+            label="Gemini API Key",
+            value=current.gemini_api_key,
+            password=True,
+            can_reveal_password=True,
+            hint_text="Paste key from aistudio.google.com/apikey",
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
+        model_dropdown = ft.Dropdown(
+            label="Gemini Model",
+            value=selected_model,
+            options=[ft.dropdown.Option(key=m, text=m) for m in model_choices],
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            bgcolor=BG_COLOR,
+            color=TEXT_COLOR,
+            width=320,
+        )
+        smtp_user_field = ft.TextField(
+            label="Sender Email",
+            value=current.smtp_username,
+            hint_text="you@gmail.com",
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
+        smtp_pass_field = ft.TextField(
+            label="Email App Password",
+            value=current.smtp_password,
+            password=True,
+            can_reveal_password=True,
+            hint_text="16-char Google App Password",
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
+        recipient_field = ft.TextField(
+            label="Send To Email (optional)",
+            value=current.recipient_email,
+            hint_text="Defaults to Sender Email",
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
+        smtp_host_field = ft.TextField(
+            label="SMTP Host",
+            value=current.smtp_host,
+            expand=True,
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
+        smtp_port_field = ft.TextField(
+            label="Port",
+            value=str(current.smtp_port),
+            width=92,
+            border=ft.OutlineInputBorder(),
+            border_color=BORDER_COLOR,
+            focused_border_color=ACCENT_COLOR,
+            color=TEXT_COLOR,
+            text_size=14,
+        )
+        attach_photos_cb = ft.Checkbox(
+            label="Attach photos to email",
+            value=current.attach_photos_to_email,
+            active_color=ACCENT_COLOR,
+        )
+
+        def close_settings(_: object = None) -> None:
+            try:
+                page.pop_dialog()
+            except Exception:
+                pass
+            page.update()
+
+        def handle_save_settings(_: object = None) -> None:
+            raw_port = (smtp_port_field.value or "465").strip()
+            try:
+                port_num = int(raw_port)
+                if not (1 <= port_num <= 65535):
+                    raise ValueError
+            except ValueError:
+                show_message("SMTP port must be a number between 1 and 65535.")
+                return
+
+            updated = AppSettings(
+                gemini_api_key=(api_key_field.value or "").strip(),
+                gemini_model=(model_dropdown.value or DEFAULT_GEMINI_MODEL).strip(),
+                smtp_host=(smtp_host_field.value or "smtp.gmail.com").strip() or "smtp.gmail.com",
+                smtp_port=port_num,
+                smtp_username=(smtp_user_field.value or "").strip(),
+                smtp_password=(smtp_pass_field.value or "").strip(),
+                recipient_email=(recipient_field.value or "").strip(),
+                attach_photos_to_email=bool(attach_photos_cb.value),
+            )
+            settings_store.save(updated)
+            close_settings()
+            show_message("Settings saved")
+
+        dialog = ft.AlertDialog(
+            modal=False,
+            bgcolor=SURFACE_COLOR,
+            title=ft.Text("Settings", size=17, color=TEXT_COLOR),
+            content=ft.Container(
+                width=340,
+                height=400,
+                content=ft.Column(
+                    scroll=ft.ScrollMode.AUTO,
+                    spacing=12,
+                    controls=[
+                        ft.Text("Gemini (On-Demand)", size=13, weight=ft.FontWeight.W_500, color=ACCENT_COLOR),
+                        api_key_field,
+                        model_dropdown,
+                        ft.Divider(height=1, color=BORDER_COLOR),
+                        ft.Text("Optional Email (SMTP)", size=13, weight=ft.FontWeight.W_500, color=MUTED_COLOR),
+                        smtp_user_field,
+                        smtp_pass_field,
+                        recipient_field,
+                        ft.Row(spacing=8, controls=[smtp_host_field, smtp_port_field]),
+                        attach_photos_cb,
+                    ],
+                ),
+            ),
+            actions=[
+                ft.TextButton(
+                    content="Cancel",
+                    style=ft.ButtonStyle(color=MUTED_COLOR),
+                    on_click=close_settings,
+                ),
+                ft.Button(
+                    content="Save",
+                    style=ft.ButtonStyle(bgcolor=ACCENT_COLOR, color="#111318"),
+                    on_click=handle_save_settings,
+                ),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        page.show_dialog(dialog)
+        page.update()
+
+    def handle_open_summary(_: object = None) -> None:
+        flush_pending_save()
+        day_page = store.load_page(current_date)
+        current_summary: DaySummary | None = store.load_summary(current_date)
+
+        if not day_page.text.strip() and not day_page.photos and current_summary is None:
+            show_message("Write some notes or add a photo first.")
+            return
+
+        if current_summary is None and not settings_store.load().gemini_api_key.strip():
+            open_settings_dialog()
+            show_message("Add your Gemini API key in Settings first.")
+            return
+
+        dialog_open = True
+        body_container = ft.Container(width=340, height=380)
+
+        def close_summary(_: object = None) -> None:
+            nonlocal dialog_open
+            if not dialog_open:
+                return
+            dialog_open = False
+            try:
+                page.pop_dialog()
+            except Exception:
+                pass
+            page.update()
+
+        def handle_dismiss(_: object = None) -> None:
+            nonlocal dialog_open
+            dialog_open = False
+
+        def render_summary_view(summary: DaySummary) -> None:
+            meta = f"Generated with {summary.model}" if summary.model else ""
+            body_container.content = ft.Column(
+                scroll=ft.ScrollMode.AUTO,
+                spacing=10,
+                controls=[
+                    ft.Markdown(
+                        summary.markdown,
+                        selectable=True,
+                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+                    ),
+                    ft.Text(meta, size=11, color=MUTED_COLOR),
+                ],
+            )
+            regen_btn.disabled = False
+            email_btn.disabled = False
+
+        def render_loading_view(text: str) -> None:
+            body_container.content = ft.Column(
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=14,
+                controls=[
+                    ft.ProgressRing(color=ACCENT_COLOR, width=32, height=32),
+                    ft.Text(text, size=14, color=MUTED_COLOR, text_align=ft.TextAlign.CENTER),
+                ],
+            )
+            regen_btn.disabled = True
+            email_btn.disabled = True
+
+        def render_error_view(message: str) -> None:
+            body_container.content = ft.Column(
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=12,
+                controls=[
+                    ft.Text(message, size=14, color=DANGER_COLOR, text_align=ft.TextAlign.CENTER),
+                ],
+            )
+            regen_btn.disabled = False
+            email_btn.disabled = current_summary is None
+
+        async def run_generation() -> None:
+            nonlocal current_summary
+            settings = settings_store.load()
+            if not settings.gemini_api_key.strip():
+                close_summary()
+                open_settings_dialog()
+                show_message("Add your Gemini API key in Settings first.")
+                return
+
+            if dialog_open:
+                render_loading_view("Summarizing your day with Gemini...")
+                page.update()
+
+            try:
+                latest_page = store.load_page(current_date)
+                photo_paths = [store.photo_path(current_date, fn) for fn in latest_page.photos]
+                result = await summarize_day(
+                    settings.gemini_api_key,
+                    settings.gemini_model,
+                    latest_page,
+                    photo_paths,
+                )
+                saved = store.save_summary(
+                    current_date,
+                    result.title,
+                    result.markdown,
+                    result.html,
+                    result.model,
+                )
+                current_summary = saved
+                refresh_summary_badge()
+                if dialog_open:
+                    render_summary_view(saved)
+                    page.update()
+            except GeminiError as exc:
+                if dialog_open:
+                    render_error_view(str(exc))
+                    page.update()
+            except Exception as exc:
+                if dialog_open:
+                    render_error_view(f"Could not generate summary: {exc}")
+                    page.update()
+
+        async def handle_email_click(_: object) -> None:
+            if current_summary is None:
+                return
+            settings = settings_store.load()
+            if not settings.smtp_username.strip() or not settings.smtp_password.strip():
+                close_summary()
+                open_settings_dialog()
+                show_message("Add email settings in Settings to send emails.")
+                return
+
+            email_btn.disabled = True
+            email_btn.content = "Sending..."
+            regen_btn.disabled = True
+            page.update()
+            try:
+                latest_page = store.load_page(current_date)
+                photo_paths = [store.photo_path(current_date, fn) for fn in latest_page.photos]
+                await send_summary_email(settings, current_summary, photo_paths=photo_paths)
+                show_message("Summary emailed!")
+            except MailError as exc:
+                show_message(str(exc))
+            finally:
+                if dialog_open:
+                    email_btn.disabled = False
+                    email_btn.content = "Email"
+                    regen_btn.disabled = False
+                    page.update()
+
+        regen_btn = ft.TextButton(
+            content="Regenerate",
+            icon=ft.Icons.REFRESH,
+            style=ft.ButtonStyle(color=ACCENT_COLOR),
+            on_click=lambda _: page.run_task(run_generation),
+        )
+        email_btn = ft.TextButton(
+            content="Email",
+            icon=ft.Icons.EMAIL_OUTLINED,
+            style=ft.ButtonStyle(color=TEXT_COLOR),
+            on_click=handle_email_click,
+        )
+        close_btn = ft.TextButton(
+            content="Close",
+            style=ft.ButtonStyle(color=MUTED_COLOR),
+            on_click=close_summary,
+        )
+
+        if current_summary is not None:
+            render_summary_view(current_summary)
+        else:
+            render_loading_view("Summarizing your day with Gemini...")
+
+        dialog = ft.AlertDialog(
+            modal=False,
+            bgcolor=SURFACE_COLOR,
+            title=ft.Text(f"Summary · {_format_date_label(current_date)}", size=16, color=TEXT_COLOR),
+            content=body_container,
+            actions=[regen_btn, email_btn, close_btn],
+            actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            on_dismiss=handle_dismiss,
+        )
+        page.show_dialog(dialog)
+        page.update()
+
+        if current_summary is None:
+            page.run_task(run_generation)
 
     async def handle_camera_click(_: object) -> None:
         flush_pending_save()
@@ -301,6 +661,8 @@ def main(page: ft.Page) -> None:
                 if item.photo_count:
                     noun = "photo" if item.photo_count == 1 else "photos"
                     parts.append(f"{item.photo_count} {noun}")
+                if item.has_summary:
+                    parts.append("Summary")
                 subtitle_text = " · ".join(parts)
 
                 tiles.append(
@@ -358,10 +720,21 @@ def main(page: ft.Page) -> None:
         bgcolor=SURFACE_COLOR,
         border_radius=14,
         border=ft.Border.all(1, ACCENT_COLOR),
-        padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
         ink=True,
         on_click=lambda _: load_date(datetime.date.today().isoformat()),
-        content=ft.Text("Today", size=12, color=ACCENT_COLOR, weight=ft.FontWeight.W_500),
+        content=ft.Text("Today", size=11, color=ACCENT_COLOR, weight=ft.FontWeight.W_500),
+    )
+
+    settings_btn = ft.IconButton(
+        icon=ft.Icons.SETTINGS,
+        icon_color=MUTED_COLOR,
+        icon_size=20,
+        width=34,
+        height=34,
+        padding=ft.Padding.all(2),
+        tooltip="Settings",
+        on_click=open_settings_dialog,
     )
 
     top_bar = ft.Container(
@@ -378,7 +751,7 @@ def main(page: ft.Page) -> None:
                             icon=ft.Icons.CHEVRON_LEFT,
                             icon_color=TEXT_COLOR,
                             icon_size=22,
-                            width=34,
+                            width=32,
                             height=34,
                             padding=ft.Padding.all(2),
                             tooltip="Previous day",
@@ -388,7 +761,7 @@ def main(page: ft.Page) -> None:
                             bgcolor=SURFACE_COLOR,
                             border_radius=18,
                             border=ft.Border.all(1, BORDER_COLOR),
-                            padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+                            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
                             ink=True,
                             on_click=open_date_picker,
                             content=date_text,
@@ -397,7 +770,7 @@ def main(page: ft.Page) -> None:
                             icon=ft.Icons.CHEVRON_RIGHT,
                             icon_color=TEXT_COLOR,
                             icon_size=22,
-                            width=34,
+                            width=32,
                             height=34,
                             padding=ft.Padding.all(2),
                             tooltip="Next day",
@@ -406,11 +779,12 @@ def main(page: ft.Page) -> None:
                     ],
                 ),
                 ft.Row(
-                    spacing=8,
+                    spacing=4,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
                         today_chip,
                         status_text,
+                        settings_btn,
                     ],
                 ),
             ],
@@ -454,45 +828,51 @@ def main(page: ft.Page) -> None:
         content=photo_row,
     )
 
-    button_style = ft.ButtonStyle(
-        bgcolor=SURFACE_COLOR,
-        color=TEXT_COLOR,
-        shape=ft.RoundedRectangleBorder(radius=12),
-        side=ft.BorderSide(width=1, color=BORDER_COLOR),
-    )
+    def _make_bar_button(
+        icon_data: ft.IconData,
+        label_text: str,
+        on_click: object,
+    ) -> tuple[ft.Container, ft.Icon, ft.Text]:
+        icon_ctrl = ft.Icon(icon_data, size=20, color=TEXT_COLOR)
+        label_ctrl = ft.Text(
+            label_text,
+            size=11,
+            color=TEXT_COLOR,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
+        btn = ft.Container(
+            expand=True,
+            height=54,
+            bgcolor=SURFACE_COLOR,
+            border_radius=12,
+            border=ft.Border.all(1, BORDER_COLOR),
+            ink=True,
+            alignment=ft.Alignment.CENTER,
+            on_click=on_click,
+            content=ft.Column(
+                spacing=2,
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[icon_ctrl, label_ctrl],
+            ),
+        )
+        return btn, icon_ctrl, label_ctrl
 
-    camera_btn = ft.FilledTonalButton(
-        content="Camera",
-        icon=ft.Icons.CAMERA_ALT,
-        expand=True,
-        height=48,
-        style=button_style,
-        on_click=handle_camera_click,
+    camera_btn, _, _ = _make_bar_button(ft.Icons.CAMERA_ALT, "Camera", handle_camera_click)
+    photos_btn, _, photos_label = _make_bar_button(ft.Icons.PHOTO_LIBRARY, "Photos", handle_pick_photos)
+    summary_btn, summary_icon, summary_label = _make_bar_button(
+        ft.Icons.AUTO_AWESOME, "Summary", handle_open_summary
     )
-    photos_btn = ft.FilledTonalButton(
-        content="Photos",
-        icon=ft.Icons.PHOTO_LIBRARY,
-        expand=True,
-        height=48,
-        style=button_style,
-        on_click=handle_pick_photos,
-    )
-    pages_btn = ft.FilledTonalButton(
-        content="Pages",
-        icon=ft.Icons.LIST_ALT,
-        expand=True,
-        height=48,
-        style=button_style,
-        on_click=handle_open_pages,
-    )
+    pages_btn, _, _ = _make_bar_button(ft.Icons.LIST_ALT, "Pages", handle_open_pages)
 
     bottom_bar = ft.Container(
         height=60,
         padding=ft.Padding.only(top=2, bottom=2),
         content=ft.Row(
-            spacing=10,
+            spacing=8,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[camera_btn, photos_btn, pages_btn],
+            controls=[camera_btn, photos_btn, summary_btn, pages_btn],
         ),
     )
 

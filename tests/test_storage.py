@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from storage import PageStore, resolve_data_dir
+from storage import AppSettings, PageStore, SettingsStore, resolve_data_dir
 
 
 class PageStoreTests(unittest.TestCase):
@@ -108,6 +108,59 @@ class PageStoreTests(unittest.TestCase):
         self.assertEqual(pages[1].photo_count, 1)
         self.assertEqual(pages[2].snippet, "Bench press 3x8")
         self.assertEqual(pages[2].photo_count, 0)
+        self.assertFalse(pages[2].has_summary)
+
+    def test_save_and_load_summary_persists_and_survives_blank_text(self) -> None:
+        self.assertIsNone(self.store.load_summary("2026-11-21"))
+        self.store.save_text("2026-11-21", "5k easy jog")
+        saved = self.store.save_summary(
+            "2026-11-21",
+            title="5K Easy Jog",
+            markdown="# 5K Easy Jog\n\n- 5 km jog",
+            html="<html><body><h1>5K Easy Jog</h1></body></html>",
+            model="gemini-3.5-flash-lite",
+        )
+        self.assertEqual(saved.title, "5K Easy Jog")
+        self.assertTrue(self.store.summary_json_path("2026-11-21").is_file())
+        self.assertTrue(self.store.summary_md_path("2026-11-21").is_file())
+        self.assertTrue(self.store.summary_html_path("2026-11-21").is_file())
+
+        reloaded = self.store.load_summary("2026-11-21")
+        self.assertIsNotNone(reloaded)
+        assert reloaded is not None
+        self.assertEqual(reloaded.title, "5K Easy Jog")
+        self.assertEqual(reloaded.model, "gemini-3.5-flash-lite")
+
+        # Clearing notes while a summary exists keeps the summary and updates text to empty
+        self.store.save_text("2026-11-21", "")
+        self.assertEqual(self.store.load_page("2026-11-21").text, "")
+        self.assertIsNotNone(self.store.load_summary("2026-11-21"))
+
+        listed = self.store.list_pages()
+        self.assertEqual(len(listed), 1)
+        self.assertTrue(listed[0].has_summary)
+
+    def test_settings_store_defaults_and_round_trip(self) -> None:
+        settings_store = SettingsStore(self.root)
+        defaults = settings_store.load()
+        self.assertEqual(defaults.gemini_api_key, "")
+        self.assertEqual(defaults.gemini_model, "gemini-3.5-flash-lite")
+        self.assertEqual(defaults.smtp_port, 465)
+        self.assertFalse(defaults.attach_photos_to_email)
+
+        updated = AppSettings(
+            gemini_api_key="test-key",
+            gemini_model="gemini-4-hydrogen",
+            smtp_host="smtp.example.com",
+            smtp_port=587,
+            smtp_username="me@example.com",
+            smtp_password="app-password",
+            recipient_email="dest@example.com",
+            attach_photos_to_email=True,
+        )
+        settings_store.save(updated)
+        reloaded = settings_store.load()
+        self.assertEqual(reloaded, updated)
 
     def test_rejects_invalid_dates_and_path_traversal(self) -> None:
         for bad_date in ["../evil", "20261120", "2026-02-30", "2026-11-20/extra", ""]:
