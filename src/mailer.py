@@ -8,7 +8,7 @@ from email.utils import make_msgid
 from pathlib import Path
 
 from gemini_service import photo_time_hint, render_summary_html
-from storage import AppSettings, DaySummary
+from storage import AppSettings, DaySummary, WeeklySummary
 
 MAX_TOTAL_ATTACHMENT_BYTES = 18 * 1024 * 1024
 
@@ -126,6 +126,58 @@ async def send_summary_email(
     host = settings.smtp_host.strip()
     password = _normalize_password(host, settings.smtp_password)
     msg = build_summary_email(settings, summary, photo_paths=photo_paths)
+    await asyncio.to_thread(
+        _send_blocking,
+        host,
+        int(settings.smtp_port),
+        settings.smtp_username.strip(),
+        password,
+        msg,
+    )
+
+
+def build_weekly_email(
+    settings: AppSettings,
+    summary: WeeklySummary,
+) -> EmailMessage:
+    """Build an embedded HTML email for the trainer-ready weekly report."""
+    host = settings.smtp_host.strip()
+    username = settings.smtp_username.strip()
+    password = _normalize_password(host, settings.smtp_password)
+    recipient = settings.recipient_email.strip() or username
+
+    if not host:
+        raise MailError("Missing SMTP host in Settings.")
+    if not username or not password:
+        raise MailError("Add your email address and App Password in Settings first.")
+    if not (1 <= int(settings.smtp_port) <= 65535):
+        raise MailError("Invalid SMTP port in Settings.")
+
+    range_label = f"{summary.week_start} to {summary.week_end}"
+    email_html = render_summary_html(
+        range_label,
+        summary.title,
+        summary.markdown,
+        header_label=f"Weekly Fitness & Diet · {range_label}",
+    )
+
+    msg = EmailMessage()
+    msg["From"] = username
+    msg["To"] = recipient
+    msg["Subject"] = f"Weekly Fitness & Diet ({range_label}): {summary.title}"
+    msg.set_content(summary.markdown)
+    msg.add_alternative(email_html, subtype="html")
+    return msg
+
+
+async def send_weekly_email(
+    settings: AppSettings,
+    summary: WeeklySummary,
+) -> None:
+    """Send the weekly summary email asynchronously off the UI event loop."""
+    host = settings.smtp_host.strip()
+    password = _normalize_password(host, settings.smtp_password)
+    msg = build_weekly_email(settings, summary)
     await asyncio.to_thread(
         _send_blocking,
         host,

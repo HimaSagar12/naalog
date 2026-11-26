@@ -18,10 +18,13 @@ from gemini_service import (  # noqa: E402
     _entry_time_hint,
     determine_summary_mode,
     extract_profile_report,
+    format_weekly_for_whatsapp,
     is_summary_stale,
+    is_weekly_stale,
     summarize_day,
+    summarize_week,
 )
-from mailer import MailError, send_summary_email  # noqa: E402
+from mailer import MailError, send_summary_email, send_weekly_email  # noqa: E402
 from storage import (  # noqa: E402
     DEFAULT_GEMINI_MODEL,
     AppSettings,
@@ -30,7 +33,11 @@ from storage import (  # noqa: E402
     PageStore,
     ProfileReportStore,
     SettingsStore,
+    WeeklyReportStore,
+    WeeklySummary,
     compute_page_fingerprint,
+    compute_week_fingerprint,
+    week_bounds,
 )
 
 BG_COLOR = "#15171C"
@@ -54,6 +61,14 @@ _LOCK_LIFECYCLE_STATES = {
 def _format_date_label(date_str: str) -> str:
     parsed = datetime.date.fromisoformat(date_str)
     return f"{parsed.strftime('%a, %b')} {parsed.day}, {parsed.year}"
+
+
+def _format_week_range_label(week_start: str, week_end: str) -> str:
+    start_d = datetime.date.fromisoformat(week_start)
+    end_d = datetime.date.fromisoformat(week_end)
+    if start_d.month == end_d.month and start_d.year == end_d.year:
+        return f"{start_d.strftime('%b')} {start_d.day}–{end_d.day}"
+    return f"{start_d.strftime('%b')} {start_d.day} – {end_d.strftime('%b')} {end_d.day}"
 
 
 async def auto_email_previous_day(
@@ -134,6 +149,7 @@ def main(page: ft.Page) -> None:
     store = PageStore()
     settings_store = SettingsStore()
     report_store = ProfileReportStore()
+    weekly_store = WeeklyReportStore()
     current_date = datetime.date.today().isoformat()
     current_page_data = DayPage(date=current_date)
     save_task: object | None = None
@@ -151,6 +167,7 @@ def main(page: ft.Page) -> None:
     page.spacing = 0
 
     file_picker = ft.FilePicker()
+    clipboard = ft.Clipboard()
 
     date_text = ft.Text(
         _format_date_label(current_date),
@@ -946,8 +963,9 @@ def main(page: ft.Page) -> None:
         dialog_open = True
         dialog_title = ft.Text(
             f"{_mode_heading(expected_mode if needs_auto_regen or current_summary is None else current_summary.mode)} · {_format_date_label(current_date)}",
-            size=16,
+            size=15,
             color=TEXT_COLOR,
+            expand=True,
         )
         body_container = ft.Container(width=340, height=380)
 
@@ -1172,10 +1190,25 @@ def main(page: ft.Page) -> None:
         else:
             render_loading_view(_loading_text_for(expected_mode), mode_name=expected_mode)
 
+        def open_weekly_from_summary(_: object) -> None:
+            close_summary()
+            handle_open_weekly(current_date)
+
+        summary_weekly_btn = ft.TextButton(
+            content="Weekly",
+            icon=ft.Icons.DATE_RANGE,
+            style=ft.ButtonStyle(color=ACCENT_COLOR),
+            on_click=open_weekly_from_summary,
+        )
+
         dialog = ft.AlertDialog(
             modal=False,
             bgcolor=SURFACE_COLOR,
-            title=dialog_title,
+            title=ft.Row(
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[dialog_title, summary_weekly_btn],
+            ),
             content=body_container,
             actions=[regen_btn, email_btn, close_btn],
             actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -1186,6 +1219,427 @@ def main(page: ft.Page) -> None:
 
         if needs_auto_regen:
             page.run_task(run_generation)
+
+    def collect_week_records(
+        week_start: str,
+        week_end: str,
+    ) -> tuple[list[tuple[str, str, str, int]], list[tuple[str, str, list[str]]], int]:
+        start_d = datetime.date.fromisoformat(week_start)
+        end_d = datetime.date.fromisoformat(week_end)
+        day_records: list[tuple[str, str, str, int]] = []
+        fp_entries: list[tuple[str, str, list[str]]] = []
+        days_logged = 0
+        cursor = start_d
+        while cursor <= end_d:
+            d_str = cursor.isoformat()
+            d_page = store.load_page(d_str)
+            d_summary = store.load_summary(d_str)
+            summary_md = d_summary.markdown if d_summary is not None else ""
+            raw_notes = d_page.text
+            photo_count = len(d_page.photos)
+            if summary_md.strip() or raw_notes.strip() or photo_count > 0:
+                days_logged += 1
+            day_records.append((d_str, summary_md, raw_notes, photo_count))
+            fp_entries.append((d_str, raw_notes, list(d_page.photos)))
+            cursor += datetime.timedelta(days=1)
+        return day_records, fp_entries, days_logged
+
+    def handle_open_weekly(anchor_date_str: str | None = None) -> None:
+        finish_editing_locked()
+        flush_pending_save()
+
+        today_d = datetime.date.today()
+        _, _, current_week_sunday = week_bounds(today_d, today=today_d)
+        week_start, week_end, week_sunday = week_bounds(anchor_date_str or current_date, today=today_d)
+        current_weekly: WeeklySummary | None = weekly_store.load_weekly(week_start)
+        weekly_open = True
+
+        week_range_text = ft.Text(
+            _format_week_range_label(week_start, week_end),
+            size=15,
+            weight=ft.FontWeight.W_500,
+            color=TEXT_COLOR,
+            expand=True,
+            text_align=ft.TextAlign.CENTER,
+        )
+        body_container = ft.Container(width=340, height=380)
+
+        def close_weekly(_: object = None) -> None:
+            nonlocal weekly_open
+            if not weekly_open:
+                return
+            weekly_open = False
+            try:
+                page.pop_dialog()
+            except Exception:
+                pass
+            page.update()
+
+        def handle_weekly_dismiss(_: object = None) -> None:
+            nonlocal weekly_open
+            weekly_open = False
+
+        def render_weekly_view(summary: WeeklySummary) -> None:
+            span = _format_week_range_label(summary.week_start, summary.week_end)
+            meta_parts = [span, f"{summary.days_logged}d logged"]
+            if summary.model:
+                meta_parts.append(summary.model)
+            emailed_hhmm = _entry_time_hint(summary.emailed_at)
+            if emailed_hhmm:
+                meta_parts.append(f"Emailed {emailed_hhmm}")
+            body_container.content = ft.Column(
+                scroll=ft.ScrollMode.AUTO,
+                spacing=10,
+                controls=[
+                    ft.Markdown(
+                        summary.markdown,
+                        selectable=True,
+                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+                    ),
+                    ft.Text(" · ".join(meta_parts), size=11, color=MUTED_COLOR),
+                ],
+            )
+            regen_btn.disabled = False
+            copy_btn.disabled = False
+            email_btn.disabled = False
+
+        def render_weekly_empty(span_start: str, span_end: str) -> None:
+            span = _format_week_range_label(span_start, span_end)
+            body_container.content = ft.Column(
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=8,
+                controls=[
+                    ft.Text(
+                        f"No logs recorded for {span}.",
+                        size=14,
+                        color=MUTED_COLOR,
+                        text_align=ft.TextAlign.CENTER,
+                    )
+                ],
+            )
+            regen_btn.disabled = True
+            copy_btn.disabled = True
+            email_btn.disabled = True
+
+        def render_weekly_loading(text: str) -> None:
+            body_container.content = ft.Column(
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=14,
+                controls=[
+                    ft.ProgressRing(color=ACCENT_COLOR, width=32, height=32),
+                    ft.Text(text, size=14, color=MUTED_COLOR, text_align=ft.TextAlign.CENTER),
+                ],
+            )
+            regen_btn.disabled = True
+            copy_btn.disabled = True
+            email_btn.disabled = True
+
+        def render_weekly_error(message: str) -> None:
+            body_container.content = ft.Column(
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=12,
+                controls=[
+                    ft.Text(message, size=14, color=DANGER_COLOR, text_align=ft.TextAlign.CENTER),
+                ],
+            )
+            regen_btn.disabled = False
+            copy_btn.disabled = current_weekly is None
+            email_btn.disabled = current_weekly is None
+
+        async def run_weekly_generation(
+            target_start: str | None = None,
+            target_end: str | None = None,
+        ) -> WeeklySummary | None:
+            nonlocal current_weekly
+            w_start = target_start or week_start
+            w_end = target_end or week_end
+            latest_settings = settings_store.load()
+            if not latest_settings.gemini_api_key.strip():
+                close_weekly()
+                open_settings_dialog()
+                show_message("Add your Gemini API key in Settings first.")
+                return None
+
+            day_records, fp_entries, days_logged = collect_week_records(w_start, w_end)
+            if days_logged == 0:
+                if weekly_open and w_start == week_start:
+                    render_weekly_empty(w_start, w_end)
+                    page.update()
+                return None
+
+            if weekly_open and w_start == week_start:
+                render_weekly_loading("Building weekly report with Gemini...")
+                page.update()
+
+            try:
+                reports_context = report_store.build_reports_context()
+                prev_start = (datetime.date.fromisoformat(w_start) - datetime.timedelta(days=7)).isoformat()
+                prev_weekly = weekly_store.load_weekly(prev_start)
+                prev_md = prev_weekly.markdown if prev_weekly is not None else ""
+                result = await summarize_week(
+                    latest_settings.gemini_api_key,
+                    latest_settings.gemini_model,
+                    w_start,
+                    w_end,
+                    day_records,
+                    fitness_goal=latest_settings.fitness_goal,
+                    body_profile=latest_settings.body_profile,
+                    reports_context=reports_context,
+                    previous_week_markdown=prev_md,
+                )
+                if w_start != week_start:
+                    return None
+                source_hash = compute_week_fingerprint(
+                    w_start,
+                    w_end,
+                    fp_entries,
+                    latest_settings.fitness_goal,
+                    latest_settings.body_profile,
+                    reports_context,
+                )
+                saved = weekly_store.save_weekly(
+                    w_start,
+                    w_end,
+                    result.title,
+                    result.markdown,
+                    result.html,
+                    result.model,
+                    source_hash=source_hash,
+                    days_logged=result.days_logged,
+                )
+                current_weekly = saved
+                if weekly_open and w_start == week_start:
+                    render_weekly_view(saved)
+                    page.update()
+                return saved
+            except GeminiError as exc:
+                if weekly_open and w_start == week_start:
+                    render_weekly_error(str(exc))
+                    page.update()
+                return None
+            except Exception as exc:
+                if weekly_open and w_start == week_start:
+                    render_weekly_error(f"Could not generate weekly report: {exc}")
+                    page.update()
+                return None
+
+        def load_week_into_dialog(anchor_str: str) -> None:
+            nonlocal week_start, week_end, week_sunday, current_weekly
+            week_start, week_end, week_sunday = week_bounds(anchor_str, today=today_d)
+            week_range_text.value = _format_week_range_label(week_start, week_end)
+            next_week_btn.disabled = week_sunday >= current_week_sunday
+
+            latest_settings = settings_store.load()
+            reports_context = report_store.build_reports_context()
+            _, fp_entries, days_logged = collect_week_records(week_start, week_end)
+            current_weekly = weekly_store.load_weekly(week_start)
+            if days_logged == 0 and current_weekly is None:
+                render_weekly_empty(week_start, week_end)
+                page.update()
+                return
+
+            stale = is_weekly_stale(
+                week_start,
+                week_end,
+                current_weekly,
+                fp_entries,
+                fitness_goal=latest_settings.fitness_goal,
+                body_profile=latest_settings.body_profile,
+                reports_context=reports_context,
+            )
+            if stale and latest_settings.gemini_api_key.strip():
+                render_weekly_loading("Building weekly report with Gemini...")
+                page.update()
+                page.run_task(run_weekly_generation, week_start, week_end)
+            elif current_weekly is not None:
+                render_weekly_view(current_weekly)
+                page.update()
+            else:
+                render_weekly_error("Add your Gemini API key in Settings first.")
+                page.update()
+
+        def step_week(delta_weeks: int) -> None:
+            target = datetime.date.fromisoformat(week_start) + datetime.timedelta(days=delta_weeks * 7)
+            load_week_into_dialog(target.isoformat())
+
+        async def handle_copy_weekly(_: object) -> None:
+            if current_weekly is None:
+                return
+            try:
+                await clipboard.set(format_weekly_for_whatsapp(current_weekly))
+                show_message("Weekly report copied!")
+            except Exception as exc:
+                show_message(f"Could not copy: {exc}")
+
+        async def handle_email_weekly(_: object) -> None:
+            nonlocal current_weekly
+            latest_settings = settings_store.load()
+            if not latest_settings.smtp_username.strip() or not latest_settings.smtp_password.strip():
+                close_weekly()
+                open_settings_dialog()
+                show_message("Add email settings in Settings to send emails.")
+                return
+
+            reports_context = report_store.build_reports_context()
+            _, fp_entries, days_logged = collect_week_records(week_start, week_end)
+            if days_logged == 0 and current_weekly is None:
+                show_message("Nothing logged in this week yet.")
+                return
+
+            needs_refresh = is_weekly_stale(
+                week_start,
+                week_end,
+                current_weekly,
+                fp_entries,
+                fitness_goal=latest_settings.fitness_goal,
+                body_profile=latest_settings.body_profile,
+                reports_context=reports_context,
+            )
+            regen_btn.disabled = True
+            copy_btn.disabled = True
+            email_btn.disabled = True
+            if needs_refresh:
+                if not latest_settings.gemini_api_key.strip():
+                    regen_btn.disabled = False
+                    copy_btn.disabled = current_weekly is None
+                    email_btn.disabled = current_weekly is None
+                    show_message("Add your Gemini API key in Settings first.")
+                    page.update()
+                    return
+                email_btn.content = "Updating..."
+                page.update()
+                refreshed = await run_weekly_generation(week_start, week_end)
+                if refreshed is None or not weekly_open:
+                    if weekly_open:
+                        regen_btn.disabled = False
+                        copy_btn.disabled = current_weekly is None
+                        email_btn.disabled = current_weekly is None
+                        email_btn.content = "Email"
+                        page.update()
+                    return
+
+            if current_weekly is None:
+                return
+
+            regen_btn.disabled = True
+            copy_btn.disabled = True
+            email_btn.disabled = True
+            email_btn.content = "Sending..."
+            page.update()
+            try:
+                await send_weekly_email(latest_settings, current_weekly)
+                marked = weekly_store.mark_weekly_emailed(week_start)
+                if marked is not None:
+                    current_weekly = marked
+                    if weekly_open:
+                        render_weekly_view(current_weekly)
+                show_message("Weekly report emailed!")
+            except MailError as exc:
+                show_message(str(exc))
+            finally:
+                if weekly_open:
+                    regen_btn.disabled = False
+                    copy_btn.disabled = current_weekly is None
+                    email_btn.disabled = current_weekly is None
+                    email_btn.content = "Email"
+                    page.update()
+
+        prev_week_btn = ft.IconButton(
+            icon=ft.Icons.CHEVRON_LEFT,
+            icon_color=TEXT_COLOR,
+            icon_size=20,
+            width=30,
+            height=30,
+            padding=ft.Padding.all(2),
+            tooltip="Previous week",
+            on_click=lambda _: step_week(-1),
+        )
+        next_week_btn = ft.IconButton(
+            icon=ft.Icons.CHEVRON_RIGHT,
+            icon_color=TEXT_COLOR,
+            icon_size=20,
+            width=30,
+            height=30,
+            padding=ft.Padding.all(2),
+            tooltip="Next week",
+            disabled=week_sunday >= current_week_sunday,
+            on_click=lambda _: step_week(1),
+        )
+        regen_btn = ft.IconButton(
+            icon=ft.Icons.REFRESH,
+            icon_color=ACCENT_COLOR,
+            icon_size=20,
+            width=34,
+            height=34,
+            padding=ft.Padding.all(4),
+            tooltip="Regenerate weekly report",
+            on_click=lambda _: page.run_task(run_weekly_generation, week_start, week_end),
+        )
+        copy_btn = ft.TextButton(
+            content="Copy",
+            icon=ft.Icons.COPY,
+            style=ft.ButtonStyle(color=TEXT_COLOR),
+            on_click=handle_copy_weekly,
+        )
+        email_btn = ft.TextButton(
+            content="Email",
+            icon=ft.Icons.EMAIL_OUTLINED,
+            style=ft.ButtonStyle(color=TEXT_COLOR),
+            on_click=handle_email_weekly,
+        )
+        close_btn = ft.TextButton(
+            content="Close",
+            style=ft.ButtonStyle(color=MUTED_COLOR),
+            on_click=close_weekly,
+        )
+
+        # Prepare initial dialog state synchronously before displaying
+        init_settings = settings_store.load()
+        init_reports_ctx = report_store.build_reports_context()
+        _, init_fp_entries, init_days_logged = collect_week_records(week_start, week_end)
+        init_stale = is_weekly_stale(
+            week_start,
+            week_end,
+            current_weekly,
+            init_fp_entries,
+            fitness_goal=init_settings.fitness_goal,
+            body_profile=init_settings.body_profile,
+            reports_context=init_reports_ctx,
+        )
+        should_auto_generate = False
+        if init_days_logged == 0 and current_weekly is None:
+            render_weekly_empty(week_start, week_end)
+        elif not init_stale and current_weekly is not None:
+            render_weekly_view(current_weekly)
+        elif init_settings.gemini_api_key.strip():
+            render_weekly_loading("Building weekly report with Gemini...")
+            should_auto_generate = True
+        elif current_weekly is not None:
+            render_weekly_view(current_weekly)
+        else:
+            render_weekly_error("Add your Gemini API key in Settings first.")
+
+        dialog = ft.AlertDialog(
+            modal=False,
+            bgcolor=SURFACE_COLOR,
+            title=ft.Row(
+                spacing=4,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[prev_week_btn, week_range_text, next_week_btn],
+            ),
+            content=body_container,
+            actions=[regen_btn, copy_btn, email_btn, close_btn],
+            actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            on_dismiss=handle_weekly_dismiss,
+        )
+        page.show_dialog(dialog)
+        page.update()
+
+        if should_auto_generate:
+            page.run_task(run_weekly_generation, week_start, week_end)
 
     async def handle_camera_click(_: object) -> None:
         finish_editing_locked()
@@ -1312,6 +1766,10 @@ def main(page: ft.Page) -> None:
                 ),
             )
 
+        def open_weekly_from_pages(_: object) -> None:
+            close_pages()
+            handle_open_weekly(current_date)
+
         dialog = ft.AlertDialog(
             modal=False,
             bgcolor=SURFACE_COLOR,
@@ -1319,12 +1777,18 @@ def main(page: ft.Page) -> None:
             content=body,
             actions=[
                 ft.TextButton(
+                    content="Weekly Report",
+                    icon=ft.Icons.DATE_RANGE,
+                    style=ft.ButtonStyle(color=ACCENT_COLOR),
+                    on_click=open_weekly_from_pages,
+                ),
+                ft.TextButton(
                     content="Close",
                     style=ft.ButtonStyle(color=TEXT_COLOR),
                     on_click=close_pages,
-                )
+                ),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
+            actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         )
         page.show_dialog(dialog)
         page.update()

@@ -13,7 +13,7 @@ import httpx
 
 import gemini_service
 import mailer
-from storage import AppSettings, DayPage, DaySummary, NoteEntry, compute_page_fingerprint
+from storage import AppSettings, DayPage, DaySummary, NoteEntry, WeeklySummary, compute_page_fingerprint
 
 
 class GeminiServiceTests(unittest.TestCase):
@@ -78,14 +78,22 @@ class GeminiServiceTests(unittest.TestCase):
                 "# Run <script>\n\n"
                 "| Meal / Time | Food & Portion | Est. Calories & Protein |\n"
                 "| --- | --- | --- |\n"
+                "| Chest Press | 2 x 12<br>1 x 12 | 30 lbs<br/>40 lbs |\n"
                 "| Lunch · 13:15 | Dal + <b>rice</b> | ~550 kcal · ~22g |\n\n"
-                "- **5 km** *easy* `zone 2`"
+                "- **5 km** *easy* `zone 2`\n\n"
+                "1. First takeaway\n"
+                "2. Second takeaway"
             ),
             photo_embeds=[("cid-1@dailylog.local", "Photo 1 · 08:30")],
         )
         self.assertIn("&lt;script&gt;", html_doc)
         self.assertNotIn("<script>alert(1)</script>", html_doc)
         self.assertIn("&lt;b&gt;rice&lt;/b&gt;", html_doc)
+        self.assertIn("2 x 12<br>1 x 12", html_doc)
+        self.assertIn("30 lbs<br>40 lbs", html_doc)
+        self.assertIn("<ol style=", html_doc)
+        self.assertIn("First takeaway</li>", html_doc)
+        self.assertIn("Second takeaway</li>", html_doc)
         self.assertIn("<table style=", html_doc)
         self.assertIn("<th style=", html_doc)
         self.assertIn("<td style=", html_doc)
@@ -393,6 +401,124 @@ class GeminiServiceTests(unittest.TestCase):
         self.assertEqual(captured_inputs[2][0]["type"], "text")
         self.assertIn("BMR: 1710 kcal", captured_inputs[2][0]["text"])
 
+    def test_weekly_input_stale_summarize_week_and_whatsapp_format(self) -> None:
+        from storage import compute_week_fingerprint
+
+        day_records = [
+            ("2026-11-23", "# Mon Wrap\n- ~1850 kcal · ~130g protein", "Eggs + chicken", 1),
+            ("2026-11-24", "", "", 0),
+            ("2026-11-25", "", "barbel shrugs\n20 kg 3 sets 10 reps each\nlat pull 25 lbs 2x10", 0),
+        ]
+        fp_entries = [
+            ("2026-11-23", "Eggs + chicken", ["a.jpg"]),
+            ("2026-11-24", "", []),
+            ("2026-11-25", "barbel shrugs\n20 kg 3 sets 10 reps each\nlat pull 25 lbs 2x10", []),
+        ]
+        prev_md = "# Earlier Week\n\n## Weights & Strength Log\n- Barbell Shrugs: 15 kg 3x10"
+        blocks = gemini_service.build_weekly_input(
+            "2026-11-23",
+            "2026-11-25",
+            day_records,
+            fitness_goal="Lean recomp",
+            body_profile="70.1kg, TDEE ~2164",
+            reports_context="- [2026-11-10 (Latest) · inbody.pdf] SMM 32kg",
+            previous_week_markdown=prev_md,
+        )
+        prompt_body = str(blocks[0]["text"])
+        self.assertIn("2026-11-23 (Mon) to 2026-11-25 (3 days in window)", prompt_body)
+        self.assertIn("Previous Week Strength Baseline:", prompt_body)
+        self.assertIn("Barbell Shrugs: 15 kg 3x10", prompt_body)
+        self.assertIn("(No log)", prompt_body)
+        self.assertIn("barbel shrugs", prompt_body)
+
+        fp = compute_week_fingerprint(
+            "2026-11-23",
+            "2026-11-25",
+            fp_entries,
+            "Lean recomp",
+            "70.1kg, TDEE ~2164",
+            "- [2026-11-10 (Latest) · inbody.pdf] SMM 32kg",
+        )
+        cached = WeeklySummary(
+            week_start="2026-11-23",
+            week_end="2026-11-25",
+            title="Mon-Wed Wrap",
+            markdown="# Mon-Wed Wrap\n\n## Weights & Strength Log\n| Exercise | Sessions | Working Sets & Weights |\n| --- | --- | --- |\n| **Barbell Shrugs** | 1 | 3×10 @ 20 kg |",
+            html="<html></html>",
+            model="gemini-3.8-flash",
+            generated_at="2026-11-25T21:00:00",
+            source_hash=fp,
+            days_logged=2,
+        )
+        self.assertFalse(
+            gemini_service.is_weekly_stale(
+                "2026-11-23",
+                "2026-11-25",
+                cached,
+                fp_entries,
+                fitness_goal="Lean recomp",
+                body_profile="70.1kg, TDEE ~2164",
+                reports_context="- [2026-11-10 (Latest) · inbody.pdf] SMM 32kg",
+            )
+        )
+        # Moving to Thursday (new week_end) triggers staleness
+        self.assertTrue(
+            gemini_service.is_weekly_stale(
+                "2026-11-23",
+                "2026-11-26",
+                cached,
+                fp_entries,
+                fitness_goal="Lean recomp",
+                body_profile="70.1kg, TDEE ~2164",
+                reports_context="- [2026-11-10 (Latest) · inbody.pdf] SMM 32kg",
+            )
+        )
+
+        wa_text = gemini_service.format_weekly_for_whatsapp(cached)
+        self.assertIn("*Weekly Fitness & Diet (2026-11-23 to 2026-11-25)*", wa_text)
+        self.assertIn("*Weights & Strength Log*", wa_text)
+        self.assertIn("• *Barbell Shrugs*", wa_text)
+        self.assertIn("3×10 @ 20 kg", wa_text)
+        self.assertNotIn("| --- |", wa_text)
+
+        captured_bodies: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "steps": [
+                        {
+                            "type": "model_output",
+                            "content": [
+                                {"type": "text", "text": "# Mon–Wed Progression\n\n## Weekly Snapshot\n- 2/3 days"}
+                            ],
+                        }
+                    ],
+                },
+            )
+
+        async def _run_week() -> gemini_service.WeeklyResult:
+            transport = httpx.MockTransport(handler)
+            async with httpx.AsyncClient(transport=transport) as client:
+                return await gemini_service.summarize_week(
+                    "test-key",
+                    "gemini-3.8-flash",
+                    "2026-11-23",
+                    "2026-11-25",
+                    day_records,
+                    client=client,
+                    fitness_goal="Lean recomp",
+                )
+
+        res = asyncio.run(_run_week())
+        self.assertEqual(res.title, "Mon–Wed Progression")
+        self.assertEqual(res.days_logged, 2)
+        self.assertEqual(captured_bodies[0]["system_instruction"], gemini_service.WEEKLY_SYSTEM_INSTRUCTION)
+        self.assertIn("Weekly Fitness &amp; Diet · 2026-11-23 to 2026-11-25", res.html)
+
 
 class MailerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -494,6 +620,39 @@ class MailerTests(unittest.TestCase):
             )
             with self.assertRaises(mailer.MailError):
                 asyncio.run(mailer.send_summary_email(tls_settings, self.summary))
+
+    def test_build_and_send_weekly_email(self) -> None:
+        weekly = WeeklySummary(
+            week_start="2026-11-23",
+            week_end="2026-11-26",
+            title="Steady Push & Recomp",
+            markdown="# Steady Push & Recomp\n\n- Avg 1,920 kcal",
+            html="<html></html>",
+            model="gemini-3.8-flash",
+            generated_at="2026-11-26T18:00:00+05:30",
+            days_logged=4,
+        )
+        settings = AppSettings(
+            smtp_host="smtp.gmail.com",
+            smtp_port=465,
+            smtp_username="me@gmail.com",
+            smtp_password="abcd efgh ijkl mnop",
+        )
+        msg = mailer.build_weekly_email(settings, weekly)
+        self.assertEqual(
+            msg["Subject"],
+            "Weekly Fitness & Diet (2026-11-23 to 2026-11-26): Steady Push & Recomp",
+        )
+        html_part = msg.get_body(preferencelist=("html",))
+        self.assertIsNotNone(html_part)
+        assert html_part is not None
+        self.assertIn("Weekly Fitness &amp; Diet · 2026-11-23 to 2026-11-26", html_part.get_content())
+
+        with mock.patch("smtplib.SMTP_SSL") as ssl_cls:
+            asyncio.run(mailer.send_weekly_email(settings, weekly))
+            server = ssl_cls.return_value.__enter__.return_value
+            server.login.assert_called_once_with("me@gmail.com", "abcdefghijklmnop")
+            server.send_message.assert_called_once()
 
 
 if __name__ == "__main__":

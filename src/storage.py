@@ -589,6 +589,201 @@ class PageStore:
         return summaries
 
 
+def compute_week_fingerprint(
+    week_start: str,
+    week_end: str,
+    day_entries: list[tuple[str, str, list[str]]],
+    fitness_goal: str = "",
+    body_profile: str = "",
+    reports_context: str = "",
+) -> str:
+    """Return a stable content hash across a week's logs, targets, and body reports."""
+    payload = json.dumps(
+        {
+            "week_start": week_start,
+            "week_end": week_end,
+            "days": [
+                {"date": d, "text": t.strip(), "photos": list(p)}
+                for d, t, p in day_entries
+            ],
+            "goal": fitness_goal.strip(),
+            "profile": body_profile.strip(),
+            "reports": reports_context.strip(),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def week_bounds(
+    anchor_date: str | datetime.date,
+    today: datetime.date | None = None,
+) -> tuple[str, str, str]:
+    """Return (week_start_monday, week_end, week_sunday) as ISO dates.
+
+    When the target week contains `today`, `week_end` stops at `today`
+    so weekly reports cover Monday -> Today rather than empty future days.
+    """
+    if isinstance(anchor_date, datetime.date):
+        anchor = anchor_date
+    else:
+        anchor = datetime.date.fromisoformat(PageStore.validate_date(anchor_date))
+    ref_today = today or datetime.date.today()
+    week_start = anchor - datetime.timedelta(days=anchor.weekday())
+    week_sunday = week_start + datetime.timedelta(days=6)
+    if week_start <= ref_today <= week_sunday:
+        week_end = min(week_sunday, ref_today)
+    else:
+        week_end = week_sunday
+    return week_start.isoformat(), week_end.isoformat(), week_sunday.isoformat()
+
+
+@dataclass(slots=True)
+class WeeklySummary:
+    week_start: str
+    week_end: str
+    title: str
+    markdown: str
+    html: str
+    model: str
+    generated_at: str
+    source_hash: str = ""
+    days_logged: int = 0
+    emailed_at: str | None = None
+
+
+class WeeklyReportStore:
+    """Stores persisted Monday-to-Sunday/Today weekly reports under weekly_reports/."""
+
+    def __init__(self, base_dir: Path | str | None = None) -> None:
+        self.base_dir = Path(base_dir) if base_dir is not None else resolve_data_dir()
+        self.weekly_dir = self.base_dir / "weekly_reports"
+
+    def summary_json_path(self, week_start: str) -> Path:
+        return self.weekly_dir / f"{PageStore.validate_date(week_start)}.json"
+
+    def summary_md_path(self, week_start: str) -> Path:
+        return self.weekly_dir / f"{PageStore.validate_date(week_start)}.md"
+
+    def summary_html_path(self, week_start: str) -> Path:
+        return self.weekly_dir / f"{PageStore.validate_date(week_start)}.html"
+
+    def load_weekly(self, week_start: str) -> WeeklySummary | None:
+        valid_start = PageStore.validate_date(week_start)
+        json_path = self.summary_json_path(valid_start)
+        if not json_path.is_file():
+            return None
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        markdown = data.get("markdown", "")
+        if not isinstance(markdown, str) or not markdown.strip():
+            return None
+        week_end = data.get("week_end")
+        if not isinstance(week_end, str):
+            week_end = valid_start
+        title = data.get("title")
+        html = data.get("html")
+        model = data.get("model")
+        generated_at = data.get("generated_at")
+        source_hash = data.get("source_hash")
+        days_logged = data.get("days_logged", 0)
+        emailed_at = data.get("emailed_at")
+        try:
+            days_count = int(days_logged)
+        except (TypeError, ValueError):
+            days_count = 0
+        return WeeklySummary(
+            week_start=valid_start,
+            week_end=week_end,
+            title=title if isinstance(title, str) and title else "Weekly Summary",
+            markdown=markdown,
+            html=html if isinstance(html, str) else "",
+            model=model if isinstance(model, str) else "",
+            generated_at=generated_at if isinstance(generated_at, str) else "",
+            source_hash=source_hash if isinstance(source_hash, str) else "",
+            days_logged=max(0, days_count),
+            emailed_at=emailed_at if isinstance(emailed_at, str) and emailed_at else None,
+        )
+
+    def save_weekly(
+        self,
+        week_start: str,
+        week_end: str,
+        title: str,
+        markdown: str,
+        html: str,
+        model: str,
+        *,
+        source_hash: str = "",
+        days_logged: int = 0,
+        emailed_at: str | None = None,
+    ) -> WeeklySummary:
+        valid_start = PageStore.validate_date(week_start)
+        valid_end = PageStore.validate_date(week_end)
+        summary = WeeklySummary(
+            week_start=valid_start,
+            week_end=valid_end,
+            title=title,
+            markdown=markdown,
+            html=html,
+            model=model,
+            generated_at=_now_iso(),
+            source_hash=source_hash,
+            days_logged=max(0, int(days_logged)),
+            emailed_at=emailed_at,
+        )
+        _atomic_write_text(
+            self.summary_json_path(valid_start),
+            json.dumps(asdict(summary), indent=2, ensure_ascii=False) + "\n",
+        )
+        _atomic_write_text(self.summary_md_path(valid_start), markdown)
+        _atomic_write_text(self.summary_html_path(valid_start), html)
+        return summary
+
+    def mark_weekly_emailed(self, week_start: str) -> WeeklySummary | None:
+        valid_start = PageStore.validate_date(week_start)
+        existing = self.load_weekly(valid_start)
+        if existing is None:
+            return None
+        updated = WeeklySummary(
+            week_start=existing.week_start,
+            week_end=existing.week_end,
+            title=existing.title,
+            markdown=existing.markdown,
+            html=existing.html,
+            model=existing.model,
+            generated_at=existing.generated_at,
+            source_hash=existing.source_hash,
+            days_logged=existing.days_logged,
+            emailed_at=_now_iso(),
+        )
+        _atomic_write_text(
+            self.summary_json_path(valid_start),
+            json.dumps(asdict(updated), indent=2, ensure_ascii=False) + "\n",
+        )
+        return updated
+
+    def list_weeks(self) -> list[str]:
+        if not self.weekly_dir.is_dir():
+            return []
+        weeks: list[str] = []
+        for entry in self.weekly_dir.iterdir():
+            if not entry.is_file() or entry.suffix != ".json":
+                continue
+            try:
+                valid = PageStore.validate_date(entry.stem)
+            except ValueError:
+                continue
+            weeks.append(valid)
+        weeks.sort(reverse=True)
+        return weeks
+
+
 _REPORT_MIME_BY_EXT = {
     ".pdf": "application/pdf",
     ".txt": "text/plain",

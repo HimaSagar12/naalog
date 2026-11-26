@@ -13,7 +13,16 @@ import flet as ft
 import camera
 import main
 from gemini_service import SummaryResult
-from storage import AppSettings, PageStore, ProfileReportStore, SettingsStore, compute_page_fingerprint
+from storage import (
+    AppSettings,
+    PageStore,
+    ProfileReportStore,
+    SettingsStore,
+    WeeklyReportStore,
+    compute_page_fingerprint,
+    compute_week_fingerprint,
+    week_bounds,
+)
 
 
 class _FakeFuture:
@@ -68,6 +77,9 @@ def _walk_controls(root: object) -> list[object]:
         content = getattr(node, "content", None)
         if content is not None and not isinstance(content, str):
             stack.append(content)
+        title = getattr(node, "title", None)
+        if title is not None and not isinstance(title, str):
+            stack.append(title)
         controls = getattr(node, "controls", None)
         if isinstance(controls, list):
             stack.extend(controls)
@@ -143,7 +155,8 @@ class UISmokeTests(unittest.TestCase):
             # Empty pages dialog opens and closes cleanly
             pages_btn.on_click(None)
             self.assertIsInstance(fake_page.dialogs[-1], ft.AlertDialog)
-            fake_page.dialogs[-1].actions[0].on_click(None)
+            self.assertEqual(fake_page.dialogs[-1].actions[0].content, "Weekly Report")
+            fake_page.dialogs[-1].actions[1].on_click(None)  # Close
 
             # Settings dialog opens and persists values
             settings_btn.on_click(None)
@@ -242,7 +255,71 @@ class UISmokeTests(unittest.TestCase):
             tiles = [c for c in _walk_controls(pages_dlg) if isinstance(c, ft.ListTile)]
             self.assertEqual(len(tiles), 1)
             self.assertIn("Summary", tiles[0].subtitle.value)
-            pages_dlg.actions[0].on_click(None)
+            pages_dlg.actions[1].on_click(None)  # Close
+
+            # Weekly report opens from Summary and renders cached Mon -> Today report with Copy & Email
+            today_d = datetime.date.today()
+            w_start, w_end, _ = week_bounds(today_d, today=today_d)
+            day_entries: list[tuple[str, str, list[str]]] = []
+            cursor = datetime.date.fromisoformat(w_start)
+            end_d = datetime.date.fromisoformat(w_end)
+            while cursor <= end_d:
+                p = store.load_page(cursor.isoformat())
+                day_entries.append((cursor.isoformat(), p.text, list(p.photos)))
+                cursor += datetime.timedelta(days=1)
+            w_fp = compute_week_fingerprint(
+                w_start,
+                w_end,
+                day_entries,
+                fitness_goal="135g protein + 5K training",
+                body_profile="28M, 178cm, 78kg, TDEE ~2500 kcal",
+            )
+            WeeklyReportStore(self.data_dir).save_weekly(
+                w_start,
+                w_end,
+                "Weekly Recomp & Training",
+                "# Weekly Recomp & Training\n\n- 1 logged day",
+                "<html><body>Weekly</body></html>",
+                "gemini-3.8-flash",
+                source_hash=w_fp,
+                days_logged=1,
+            )
+            summary_btn.on_click(None)
+            summary_dlg = fake_page.dialogs[-1]
+            weekly_shortcut = next(
+                c
+                for c in _walk_controls(summary_dlg)
+                if isinstance(c, ft.TextButton) and c.content == "Weekly"
+            )
+            weekly_shortcut.on_click(None)
+            weekly_dlg = fake_page.dialogs[-1]
+            self.assertIsInstance(weekly_dlg, ft.AlertDialog)
+            weekly_controls = _walk_controls(weekly_dlg)
+            self.assertTrue(any(isinstance(c, ft.Markdown) for c in weekly_controls))
+            copy_btn = next(
+                c for c in weekly_controls if isinstance(c, ft.TextButton) and c.content == "Copy"
+            )
+            self.assertFalse(copy_btn.disabled)
+            weekly_dlg.actions[3].on_click(None)  # Close
+
+            # Navigating via Pages -> Weekly Report into an empty previous week renders calm empty state
+            pages_btn.on_click(None)
+            pages_dlg2 = fake_page.dialogs[-1]
+            pages_dlg2.actions[0].on_click(None)  # Weekly Report
+            weekly_dlg2 = fake_page.dialogs[-1]
+            prev_week_btn = next(
+                c
+                for c in _walk_controls(weekly_dlg2)
+                if isinstance(c, ft.IconButton) and c.tooltip == "Previous week"
+            )
+            prev_week_btn.on_click(None)
+            self.assertTrue(
+                any(
+                    isinstance(c, ft.Text) and "No logs recorded" in (c.value or "")
+                    for c in _walk_controls(weekly_dlg2)
+                )
+            )
+            weekly_dlg2.actions[3].on_click(None)  # Close
 
     def test_auto_lock_double_tap_unlock_and_draft_undo(self) -> None:
         fake_page = _FakePage()

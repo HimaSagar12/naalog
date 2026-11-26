@@ -14,8 +14,11 @@ from storage import (
     PageStore,
     ProfileReportStore,
     SettingsStore,
+    WeeklyReportStore,
     compute_page_fingerprint,
+    compute_week_fingerprint,
     resolve_data_dir,
+    week_bounds,
 )
 
 
@@ -401,6 +404,68 @@ class ProfileReportStoreTests(unittest.TestCase):
             self.reports.add_report_bytes("bad.exe", b"mz")
         with self.assertRaises(ValueError):
             self.reports.report_path("../evil.pdf")
+
+
+class WeeklyReportStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.weekly = WeeklyReportStore(self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_week_bounds_fingerprint_and_weekly_round_trip(self) -> None:
+        import datetime
+
+        today = datetime.date(2026, 11, 26)  # Thursday
+        self.assertEqual(
+            week_bounds("2026-11-25", today=today),
+            ("2026-11-23", "2026-11-26", "2026-11-29"),
+        )
+        # Past week spans full Monday -> Sunday
+        self.assertEqual(
+            week_bounds("2026-11-18", today=today),
+            ("2026-11-16", "2026-11-22", "2026-11-22"),
+        )
+
+        fp1 = compute_week_fingerprint(
+            "2026-11-23",
+            "2026-11-26",
+            [("2026-11-25", "Bench 60kg 3x8", [])],
+            fitness_goal="135g protein",
+        )
+        fp2 = compute_week_fingerprint(
+            "2026-11-23",
+            "2026-11-26",
+            [("2026-11-25", "Bench 65kg 3x8", [])],
+            fitness_goal="135g protein",
+        )
+        self.assertNotEqual(fp1, fp2)
+
+        saved = self.weekly.save_weekly(
+            "2026-11-23",
+            "2026-11-26",
+            "Push & Recomp Week",
+            "# Push & Recomp Week\n\n- 1 session",
+            "<html><body><h1>Push</h1></body></html>",
+            "gemini-3.8-flash",
+            source_hash=fp1,
+            days_logged=3,
+        )
+        self.assertEqual(saved.days_logged, 3)
+        self.assertIsNone(saved.emailed_at)
+        self.assertTrue(self.weekly.summary_md_path("2026-11-23").is_file())
+        self.assertTrue(self.weekly.summary_html_path("2026-11-23").is_file())
+
+        emailed = self.weekly.mark_weekly_emailed("2026-11-23")
+        self.assertIsNotNone(emailed)
+        assert emailed is not None
+        self.assertIsNotNone(emailed.emailed_at)
+        self.assertEqual(self.weekly.load_weekly("2026-11-23"), emailed)
+
+        self.weekly.save_weekly("2026-11-16", "2026-11-22", "Earlier", "# Earlier", "<html></html>", "m")
+        self.assertEqual(self.weekly.list_weeks(), ["2026-11-23", "2026-11-16"])
 
 
 if __name__ == "__main__":

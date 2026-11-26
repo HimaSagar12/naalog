@@ -11,7 +11,14 @@ from typing import Any
 
 import httpx
 
-from storage import DEFAULT_GEMINI_MODEL, DayPage, DaySummary, compute_page_fingerprint
+from storage import (
+    DEFAULT_GEMINI_MODEL,
+    DayPage,
+    DaySummary,
+    WeeklySummary,
+    compute_page_fingerprint,
+    compute_week_fingerprint,
+)
 
 WRAPUP_CUTOFF_TIME = datetime.time(23, 30)
 
@@ -52,6 +59,7 @@ Tone: factual, sharp, concise, and zero-judgment (no preachy lectures, no guilt,
 
 How to interpret inputs & avoid common mistakes:
 - Combine typed notes with every attached photo: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract distance, duration, pace, heart rate, steps, calories burned), and meal photos.
+- Preserve exact logged weight units (kg vs lb/lbs — never silently convert lbs to kg) and keep split/progressive sets concise on one line (for example, `2×12 @ 30 lbs, 1×12 @ 40 lbs`).
 - For Indian and home-cooked dishes, estimate conservatively: weighed bone-in curries include ~20-25% bone and ~30-40% gravy/oil (for example, 350g bone-in chicken curry yields roughly ~120-160g edible meat, not 350g boneless breast). Mark estimated values with `~`.
 - Arithmetic must match: calculate every meal row in `## Diet & Meals` first, sum those exact row numbers for `Est. Daily Totals`, and repeat those exact same totals in `## Quick Snapshot`.
 - Strict zero-hallucination rule: omit `Energy / Recovery` completely unless sleep, mood, energy, or soreness was actually logged; never call tea, coffee, or soda/Diet Coke "adequate hydration".
@@ -79,6 +87,7 @@ Tone: factual, sharp, concise, and zero-judgment (no preachy lectures, no guilt,
 
 How to interpret inputs & avoid common mistakes:
 - Combine typed notes with every attached photo so far: gym/workout pics, Strava/Fitbit/smartwatch screenshots (extract distance, duration, pace, heart rate, steps, calories burned), and meal photos.
+- Preserve exact logged weight units (kg vs lb/lbs — never silently convert lbs to kg) and keep split/progressive sets concise on one line (for example, `2×12 @ 30 lbs, 1×12 @ 40 lbs`).
 - For Indian and home-cooked dishes, estimate conservatively: weighed bone-in curries include ~20-25% bone and ~30-40% gravy/oil (for example, 350g bone-in chicken curry yields roughly ~120-160g edible meat, not 350g boneless breast). Mark estimated values with `~`.
 - Arithmetic must match: calculate every meal row in `## Meals So Far` first, sum those exact row numbers for `Est. Totals So Far`, and repeat those exact same totals in `## So Far Today`.
 - Strict zero-hallucination rule: never call tea, coffee, or soda/Diet Coke "adequate hydration", and never invent unlogged metrics.
@@ -111,12 +120,48 @@ Rules:
   * Any notable or out-of-range lab/blood markers (Vitamin D, B12, HbA1c, lipids, thyroid, iron/ferritin, liver/kidney flags)
 - Factual metrics only — no coaching advice or fluff."""
 
+WEEKLY_SYSTEM_INSTRUCTION = """You are a calm, practical Fitness & Diet Analyst creating a trainer-ready Weekly Summary & Progression Report covering Monday through the end date provided.
+Tone: factual, sharp, structured, and zero-judgment — easy for both the user and a personal trainer/coach to scan in 20 seconds.
+
+Critical rules:
+- Calculate daily nutrition and step averages ONLY over days with logged data in that metric (never divide a partial Mon–Thu week by 7). Always state the logged-day count clearly (for example, `4 of 4 days` or `6 of 7 days`).
+- Normalize casual gym notes without losing precision: fix typos (`barbel` -> `Barbell Shrugs`, `lat pull down` -> `Lat Pulldown`), preserve exact weight units (`kg` vs `lb`/`lbs` — never silently convert lbs to kg), and combine split/progressive sets cleanly on one line (`2×10 @ 25 lb, 1×10 @ 30 lb`).
+- Include every day in the date range in the diet/activity table; briefly mark empty days as `No log` rather than inventing numbers.
+- Evaluate weekly calorie balance against `User Profile & Daily Targets` and `Body Checkup & Lab Reports History` (BMR/TDEE) if provided, flagging sustained steep deficits or low-protein patterns rather than overreacting to one day.
+- Omit `## Weights & Strength Log` only if zero strength/weight exercises appear anywhere in the week.
+
+Output format (clean Markdown):
+1. First line must be one focused title: `# <Short Weekly Title>` (for example `# Nov 23–26: Steady Recomp & Push/Pull Progression`).
+2. `## Weekly Snapshot`
+   - Short scannable bullets covering **Days Logged** (`X/Y days`), **Daily Avg Nutrition** (`~kcal/day · ~g protein/day` across logged days), **Weekly Calorie Balance** vs target/TDEE, **Workouts & Activity** (sessions, cardio, avg steps), and **Body Weight Trend** (only if scale/scan weights were logged).
+3. `## Day-by-Day Diet & Activity`
+   - Markdown table with one row per day:
+     | Day | Est. kcal | Protein | Key Meals & Intake | Workout / Steps |
+     | --- | --- | --- | --- | --- |
+   - Follow with 1–2 concise **Weekly Diet Patterns** bullets (protein pacing, veggies/fiber consistency, severe deficit days, or late caffeine).
+4. `## Weights & Strength Log` *(omit only if zero lifting/strength exercises logged)*
+   - Summarize each normalized exercise across the week in a Markdown table:
+     | Exercise | Sessions | Working Sets & Weights | Progression / Note |
+     | --- | --- | --- | --- |
+   - Note increases or stalls within the week and against `Previous Week Strength Baseline` when provided.
+5. `## Trainer Notes & Next Steps`
+   - 2–4 concrete coaching/trainer takeaways for the upcoming week (lift progression targets, calorie/protein tweaks, recovery)."""
+
 
 @dataclass(slots=True)
 class ProfileExtractionResult:
     summary: str
     report_date: str | None
     model: str
+
+
+@dataclass(slots=True)
+class WeeklyResult:
+    title: str
+    markdown: str
+    html: str
+    model: str
+    days_logged: int = 0
 
 
 class GeminiError(Exception):
@@ -363,6 +408,7 @@ def extract_title(markdown_text: str) -> str:
 
 def _format_inline_md(text: str) -> str:
     escaped = html.escape(text, quote=True)
+    escaped = re.sub(r"&lt;br\s*/?&gt;", "<br>", escaped, flags=re.IGNORECASE)
     escaped = re.sub(
         r"`([^`]+)`",
         r'<code style="background:#f1f4f8;padding:1px 5px;border-radius:4px;font-size:90%;">\1</code>',
@@ -389,11 +435,16 @@ def _is_table_separator(line: str) -> bool:
     return bool(cells) and all(bool(re.fullmatch(r":?-{3,}:?", cell)) for cell in cells)
 
 
+_ORDERED_ITEM_RE = re.compile(r"^\d+\.\s+(.+)$")
+
+
 def render_summary_html(
     date_str: str,
     title: str,
     markdown_text: str,
     photo_embeds: list[tuple[str, str]] | None = None,
+    *,
+    header_label: str | None = None,
 ) -> str:
     """Render a summary's Markdown into an inline-styled HTML page/email body."""
     h1_style = "font-size:22px;margin:0 0 16px 0;color:#161b22;line-height:1.3;"
@@ -403,6 +454,7 @@ def render_summary_html(
     )
     h3_style = "font-size:14px;margin:14px 0 6px 0;color:#364152;"
     ul_style = "margin:6px 0 12px 0;padding-left:20px;"
+    ol_style = "margin:6px 0 12px 0;padding-left:22px;"
     li_style = "margin:4px 0;"
     p_style = "margin:8px 0;"
     table_style = "width:100%;border-collapse:collapse;margin:10px 0 14px 0;font-size:14px;"
@@ -413,7 +465,7 @@ def render_summary_html(
     td_style = "padding:8px 10px;border:1px solid #e6ebf0;vertical-align:top;"
 
     body_parts: list[str] = []
-    in_list = False
+    list_tag: str | None = None
     paragraph_lines: list[str] = []
 
     def _flush_paragraph() -> None:
@@ -423,10 +475,19 @@ def render_summary_html(
             paragraph_lines.clear()
 
     def _close_list() -> None:
-        nonlocal in_list
-        if in_list:
-            body_parts.append("</ul>")
-            in_list = False
+        nonlocal list_tag
+        if list_tag is not None:
+            body_parts.append(f"</{list_tag}>")
+            list_tag = None
+
+    def _ensure_list(tag: str) -> None:
+        nonlocal list_tag
+        if list_tag == tag:
+            return
+        _close_list()
+        style = ol_style if tag == "ol" else ul_style
+        body_parts.append(f'<{tag} style="{style}">')
+        list_tag = tag
 
     lines = markdown_text.splitlines()
     idx = 0
@@ -452,6 +513,7 @@ def render_summary_html(
                     or row_line.startswith("#")
                     or row_line.startswith("- ")
                     or row_line.startswith("* ")
+                    or _ORDERED_ITEM_RE.match(row_line) is not None
                 ):
                     break
                 cells = _split_table_row(row_line)
@@ -475,6 +537,7 @@ def render_summary_html(
             )
             continue
 
+        ol_match = _ORDERED_ITEM_RE.match(line)
         if line.startswith("### "):
             _flush_paragraph()
             _close_list()
@@ -489,10 +552,14 @@ def render_summary_html(
             body_parts.append(f'<h1 style="{h1_style}">{_format_inline_md(line[2:].strip())}</h1>')
         elif line.startswith("- ") or line.startswith("* "):
             _flush_paragraph()
-            if not in_list:
-                body_parts.append(f'<ul style="{ul_style}">')
-                in_list = True
+            _ensure_list("ul")
             body_parts.append(f'<li style="{li_style}">{_format_inline_md(line[2:].strip())}</li>')
+        elif ol_match is not None:
+            _flush_paragraph()
+            _ensure_list("ol")
+            body_parts.append(
+                f'<li style="{li_style}">{_format_inline_md(ol_match.group(1).strip())}</li>'
+            )
         else:
             _close_list()
             paragraph_lines.append(line)
@@ -516,7 +583,7 @@ def render_summary_html(
             )
 
     safe_title = html.escape(title, quote=True)
-    safe_date = html.escape(date_str, quote=True)
+    safe_badge = html.escape(header_label or f"Fitness & Diet · {date_str}", quote=True)
     content_html = "\n      ".join(body_parts)
 
     return (
@@ -525,7 +592,7 @@ def render_summary_html(
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
-        f"  <title>Fitness &amp; Diet · {safe_date} — {safe_title}</title>\n"
+        f"  <title>{safe_badge} — {safe_title}</title>\n"
         "</head>\n"
         '<body style="margin:0;padding:0;background:#f5f7f9;color:#1f242d;'
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;"
@@ -533,7 +600,7 @@ def render_summary_html(
         '  <div style="background:#f5f7f9;padding:20px;">\n'
         '    <div style="max-width:640px;margin:0 auto;background:#ffffff;'
         'border:1px solid #e2e6ec;border-radius:12px;padding:24px;">\n'
-        f'      <div style="font-size:13px;color:#647082;margin-bottom:6px;">Fitness &amp; Diet · {safe_date}</div>\n'
+        f'      <div style="font-size:13px;color:#647082;margin-bottom:6px;">{safe_badge}</div>\n'
         f"      {content_html}\n"
         "    </div>\n"
         "  </div>\n"
@@ -817,3 +884,230 @@ async def summarize_day(
     finally:
         if owns_client:
             await active_client.aclose()
+
+
+def _extract_strength_excerpt(previous_week_markdown: str, max_chars: int = 1500) -> str:
+    if not previous_week_markdown.strip():
+        return ""
+    lines = previous_week_markdown.splitlines()
+    captured: list[str] = []
+    in_section = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            if in_section:
+                break
+            heading = stripped[3:].lower()
+            if "weight" in heading or "strength" in heading:
+                in_section = True
+                captured.append(stripped)
+            continue
+        if in_section:
+            captured.append(line.rstrip())
+    excerpt = "\n".join(captured).strip()
+    if len(excerpt) > max_chars:
+        excerpt = excerpt[: max_chars - 3].rstrip() + "..."
+    return excerpt
+
+
+def is_weekly_stale(
+    week_start: str,
+    week_end: str,
+    weekly_summary: WeeklySummary | None,
+    day_entries: list[tuple[str, str, list[str]]],
+    *,
+    fitness_goal: str = "",
+    body_profile: str = "",
+    reports_context: str = "",
+) -> bool:
+    """Return True when a cached weekly report is missing or out of date."""
+    if weekly_summary is None:
+        return True
+    if weekly_summary.week_end != week_end:
+        return True
+    if not weekly_summary.source_hash:
+        return True
+    expected_hash = compute_week_fingerprint(
+        week_start,
+        week_end,
+        day_entries,
+        fitness_goal,
+        body_profile,
+        reports_context,
+    )
+    return weekly_summary.source_hash != expected_hash
+
+
+def build_weekly_input(
+    week_start: str,
+    week_end: str,
+    day_records: list[tuple[str, str, str, int]],
+    *,
+    fitness_goal: str = "",
+    body_profile: str = "",
+    reports_context: str = "",
+    previous_week_markdown: str = "",
+) -> list[dict[str, Any]]:
+    """Build text-only prompt input for a Monday-to-end weekly diet & weights report."""
+    header_parts = [f"Week Range: {week_start} (Mon) to {week_end} ({len(day_records)} days in window)"]
+    if body_profile.strip():
+        header_parts.append(f"User Profile & Daily Targets: {body_profile.strip()}")
+    if fitness_goal.strip():
+        header_parts.append(f"Fitness & Diet Goal: {fitness_goal.strip()}")
+    if reports_context.strip():
+        header_parts.append(f"Body Checkup & Lab Reports History:\n{reports_context.strip()}")
+
+    prev_strength = _extract_strength_excerpt(previous_week_markdown)
+    if prev_strength:
+        header_parts.append(f"Previous Week Strength Baseline:\n{prev_strength}")
+
+    day_blocks: list[str] = []
+    for date_str, summary_md, raw_notes, photo_count in day_records:
+        day_name = datetime.date.fromisoformat(date_str).strftime("%a")
+        header = f"### {day_name} · {date_str}"
+        if summary_md.strip():
+            raw_hint = f"\n[Raw typed notes]\n{raw_notes.strip()}" if raw_notes.strip() else ""
+            day_blocks.append(f"{header}\n{summary_md.strip()}{raw_hint}")
+        elif raw_notes.strip() or photo_count > 0:
+            notes_body = raw_notes.strip() or "(Photos attached but not yet summarized — no daily summary saved)"
+            photo_note = f" ({photo_count} photo(s) attached on this day)" if photo_count else ""
+            day_blocks.append(f"{header}{photo_note}\n[Unsummarized raw notes]\n{notes_body}")
+        else:
+            day_blocks.append(f"{header}\n(No log)")
+
+    full_text = "\n\n".join(header_parts) + "\n\nDaily Logs:\n\n" + "\n\n".join(day_blocks)
+    return [{"type": "text", "text": full_text}]
+
+
+async def summarize_week(
+    api_key: str,
+    model: str,
+    week_start: str,
+    week_end: str,
+    day_records: list[tuple[str, str, str, int]],
+    *,
+    client: httpx.AsyncClient | None = None,
+    sleep_fn: Any = asyncio.sleep,
+    fitness_goal: str = "",
+    body_profile: str = "",
+    reports_context: str = "",
+    previous_week_markdown: str = "",
+) -> WeeklyResult:
+    """Generate a structured weekly fitness, weights & diet report via Gemini."""
+    clean_key = api_key.strip()
+    if not clean_key:
+        raise GeminiError("Missing Gemini API key. Add it in Settings first.")
+
+    days_logged = sum(
+        1
+        for _, summary_md, raw_notes, photo_count in day_records
+        if summary_md.strip() or raw_notes.strip() or photo_count > 0
+    )
+    if days_logged == 0:
+        raise GeminiError("Nothing logged in this week yet.")
+
+    input_blocks = build_weekly_input(
+        week_start,
+        week_end,
+        day_records,
+        fitness_goal=fitness_goal,
+        body_profile=body_profile,
+        reports_context=reports_context,
+        previous_week_markdown=previous_week_markdown,
+    )
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=15.0))
+    try:
+        markdown_text, candidate = await _run_interactions_request(
+            active_client,
+            clean_key,
+            model,
+            WEEKLY_SYSTEM_INSTRUCTION,
+            input_blocks,
+            error_context="a weekly report",
+            sleep_fn=sleep_fn,
+        )
+        title = extract_title(markdown_text)
+        range_label = f"{week_start} to {week_end}"
+        html_text = render_summary_html(
+            range_label,
+            title,
+            markdown_text,
+            header_label=f"Weekly Fitness & Diet · {range_label}",
+        )
+        return WeeklyResult(
+            title=title,
+            markdown=markdown_text,
+            html=html_text,
+            model=candidate,
+            days_logged=days_logged,
+        )
+    finally:
+        if owns_client:
+            await active_client.aclose()
+
+
+def _wa_inline(text: str) -> str:
+    clean = re.sub(r"<br\s*/?>", ", ", text, flags=re.IGNORECASE)
+    return re.sub(r"\*\*([^*]+)\*\*", r"*\1*", clean).strip()
+
+
+def format_weekly_for_whatsapp(summary: WeeklySummary) -> str:
+    """Convert a WeeklySummary Markdown report into clean mobile-readable WhatsApp text."""
+    out: list[str] = [f"*Weekly Fitness & Diet ({summary.week_start} to {summary.week_end})*"]
+    lines = summary.markdown.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx].strip()
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            idx += 1
+            continue
+
+        if "|" in line and idx + 1 < len(lines) and _is_table_separator(lines[idx + 1]):
+            headers = [_wa_inline(h) for h in _split_table_row(line)]
+            idx += 2
+            while idx < len(lines):
+                row_line = lines[idx].strip()
+                if (
+                    not row_line
+                    or "|" not in row_line
+                    or row_line.startswith("#")
+                    or row_line.startswith("- ")
+                    or row_line.startswith("* ")
+                    or _ORDERED_ITEM_RE.match(row_line) is not None
+                ):
+                    break
+                cells = [_wa_inline(c) for c in _split_table_row(row_line)]
+                if cells:
+                    lead = cells[0].strip("*").strip()
+                    details = [
+                        f"{h}: {c}" if h else c
+                        for h, c in zip(headers[1:], cells[1:])
+                        if c
+                    ]
+                    if lead and details:
+                        out.append(f"• *{lead}* — " + " · ".join(details))
+                    elif lead:
+                        out.append(f"• *{lead}*")
+                idx += 1
+            continue
+
+        if line.startswith("# "):
+            out.append(f"*{_wa_inline(line[2:])}*")
+        elif line.startswith("## "):
+            if out and out[-1] != "":
+                out.append("")
+            out.append(f"*{_wa_inline(line[3:])}*")
+        elif line.startswith("### "):
+            out.append(f"*{_wa_inline(line[4:])}*")
+        elif line.startswith("- ") or line.startswith("* "):
+            out.append(f"• {_wa_inline(line[2:])}")
+        else:
+            out.append(_wa_inline(line))
+        idx += 1
+
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out)
