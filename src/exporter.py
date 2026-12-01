@@ -340,7 +340,7 @@ def build_export_filename(options: ExportOptions) -> str:
         tag = "_workouts"
     else:
         tag = "_photos"
-    return f"fitness-log_{date_part}{tag}.{options.fmt}"
+    return f"naalog_{date_part}{tag}.{options.fmt}"
 
 
 def _format_photo_caption(filename: str) -> str:
@@ -391,7 +391,7 @@ def build_export_markdown(
 ) -> str:
     photo_total = sum(len(d.photo_paths) for d in days) if options.include_images else 0
     lines: list[str] = [
-        f"# Daily Log Export · {options.start_date} to {options.end_date}",
+        f"# NaaLog Export · {options.start_date} to {options.end_date}",
         "",
         f"- **Window:** {_format_range_human(options.start_date, options.end_date)} ({len(days)} day(s))",
         f"- **Filters:** {_describe_filters(options)}",
@@ -586,12 +586,12 @@ def build_export_html(
     ]
     if options.include_images:
         meta_parts.append(f"{photo_total} photo(s)")
-    safe_badge = html.escape("Daily Log Export", quote=True)
+    safe_badge = html.escape("NaaLog Export", quote=True)
     safe_title = html.escape(f"{options.start_date} to {options.end_date}", quote=True)
 
     sections: list[str] = [
         '<div style="background:#23463b;color:#ffffff;border-radius:10px;padding:18px 20px;margin-bottom:16px;">',
-        '<div style="font-size:20px;font-weight:700;margin-bottom:4px;">Daily Log Export</div>',
+        '<div style="font-size:20px;font-weight:700;margin-bottom:4px;">NaaLog Export</div>',
         f'<div style="font-size:13px;color:#dcebe4;">{html.escape(" · ".join(meta_parts))}</div>',
         "</div>",
     ]
@@ -699,7 +699,7 @@ def build_export_pdf(
     meta_parts = [_describe_filters(options)]
     if options.include_images:
         meta_parts.append(f"{photo_total} photo(s)")
-    doc.draw_banner("Daily Log Export", subtitle, " · ".join(meta_parts))
+    doc.draw_banner("NaaLog Export", subtitle, " · ".join(meta_parts))
 
     if include_text_data and (body_profile.strip() or fitness_goal.strip()):
         info_lines: list[str] = []
@@ -758,8 +758,8 @@ def build_export_pdf(
 
         doc.add_spacer(6.0)
 
-    footer_left = f"Daily Log Export · {options.start_date} to {options.end_date}"
-    return doc.build(footer_left=footer_left, title=f"Daily Log Export ({options.start_date} to {options.end_date})")
+    footer_left = f"NaaLog Export · {options.start_date} to {options.end_date}"
+    return doc.build(footer_left=footer_left, title=f"NaaLog Export ({options.start_date} to {options.end_date})")
 
 
 def build_export_zip(
@@ -774,7 +774,7 @@ def build_export_zip(
     photo_total = sum(len(d.photo_paths) for d in days) if options.include_images else 0
 
     manifest = {
-        "app": "Daily Log",
+        "app": "NaaLog",
         "exported_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "start_date": options.start_date,
         "end_date": options.end_date,

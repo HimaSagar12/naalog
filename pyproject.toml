@@ -1,7 +1,7 @@
 [project]
 name = "fitness-log"
-version = "0.7.0"
-description = "Simple daily text and photo log app built with Flet"
+version = "0.7.1"
+description = "Calm daily fitness, diet, and photo log built with Flet & Gemini"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -11,7 +11,7 @@ dependencies = [
 
 [tool.flet]
 org = "com.sagar"
-product = "Daily Log"
+product = "NaaLog"
 
 [tool.flet.app]
 path = "src"

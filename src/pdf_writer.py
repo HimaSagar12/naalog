@@ -1147,7 +1147,7 @@ class PdfDocument:
 
             self.cursor_y -= total_row_h
 
-    def build(self, footer_left: str = "", title: str = "Daily Log Export") -> bytes:
+    def build(self, footer_left: str = "", title: str = "NaaLog Export") -> bytes:
         total_pages = len(self.pages)
         norm_footer = _normalize_winansi(footer_left)
 
@@ -1206,7 +1206,7 @@ class PdfDocument:
 
         safe_title = _to_pdf_winansi(title).decode("latin1")
         objects[7] = (
-            f"<< /Title ({safe_title}) /Producer (Daily Log PDF Writer) >>"
+            f"<< /Title ({safe_title}) /Producer (NaaLog PDF Writer) >>"
         ).encode("latin1")
 
         for img_idx, image in enumerate(self.images):

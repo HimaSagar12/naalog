@@ -332,7 +332,7 @@ class ExporterTests(unittest.TestCase):
             body_profile="28M, 178cm, 70.1kg",
             fitness_goal="Lean recomp",
         )
-        self.assertEqual(full_pdf.filename, "fitness-log_2026-11-25.pdf")
+        self.assertEqual(full_pdf.filename, "naalog_2026-11-25.pdf")
         self.assertEqual(full_pdf.mime_type, "application/pdf")
         self.assertTrue(full_pdf.data.startswith(b"%PDF-1.4\n"))
         self.assertTrue(full_pdf.data.endswith(b"%%EOF\n"))
@@ -367,7 +367,7 @@ class ExporterTests(unittest.TestCase):
                 include_workouts=True,
             ),
         )
-        self.assertEqual(no_images_no_diet.filename, "fitness-log_2026-11-25_workouts.pdf")
+        self.assertEqual(no_images_no_diet.filename, "naalog_2026-11-25_workouts.pdf")
         self.assertEqual(no_images_no_diet.photos_exported, 0)
         self.assertNotIn(b"/Subtype /Image", no_images_no_diet.data)
         wo_streams = _extract_pdf_streams_text(no_images_no_diet.data)
@@ -391,7 +391,7 @@ class ExporterTests(unittest.TestCase):
             ExportOptions("2026-11-24", "2026-11-25", fmt="zip", include_images=True, include_diet=True, include_workouts=True),
             fitness_goal="140g protein",
         )
-        self.assertEqual(full_zip.filename, "fitness-log_2026-11-24_to_2026-11-25.zip")
+        self.assertEqual(full_zip.filename, "naalog_2026-11-24_to_2026-11-25.zip")
         self.assertEqual(full_zip.mime_type, "application/zip")
         with zipfile.ZipFile(io.BytesIO(full_zip.data), "r") as zf:
             names = set(zf.namelist())
@@ -414,7 +414,7 @@ class ExporterTests(unittest.TestCase):
             self.store,
             ExportOptions("2026-11-24", "2026-11-25", fmt="zip", include_images=False, include_diet=True, include_workouts=False),
         )
-        self.assertEqual(diet_only_zip.filename, "fitness-log_2026-11-24_to_2026-11-25_diet.zip")
+        self.assertEqual(diet_only_zip.filename, "naalog_2026-11-24_to_2026-11-25_diet.zip")
         with zipfile.ZipFile(io.BytesIO(diet_only_zip.data), "r") as zf:
             names = set(zf.namelist())
             self.assertFalse(any("/photos/" in n for n in names))
@@ -435,7 +435,7 @@ class ExporterTests(unittest.TestCase):
             self.store,
             ExportOptions("2026-11-24", "2026-11-25", fmt="zip", include_images=True, include_diet=False, include_workouts=False),
         )
-        self.assertEqual(photos_only_zip.filename, "fitness-log_2026-11-24_to_2026-11-25_photos.zip")
+        self.assertEqual(photos_only_zip.filename, "naalog_2026-11-24_to_2026-11-25_photos.zip")
         with zipfile.ZipFile(io.BytesIO(photos_only_zip.data), "r") as zf:
             names = set(zf.namelist())
             self.assertIn(f"days/2026-11-24/photos/{photo_rel}", names)

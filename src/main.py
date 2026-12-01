@@ -174,7 +174,7 @@ def main(page: ft.Page) -> None:
     last_draft_snapshot = ""
     auto_email_in_flight: set[str] = set()
 
-    page.title = "Daily Log"
+    page.title = "NaaLog"
     page.bgcolor = BG_COLOR
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 0
@@ -2064,7 +2064,7 @@ def main(page: ft.Page) -> None:
                                 name=result.filename,
                             )
                         ],
-                        title="Daily Log Export",
+                        title="NaaLog Export",
                         subject=result.filename,
                     )
             except Exception as exc:
