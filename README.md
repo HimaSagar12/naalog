@@ -1,4 +1,4 @@
-# NaaLog (`v0.7.1`)
+# NaaLog (`v0.7.2`)
 
 **NaaLog** (*నా లాగ్* — "my log") is a calm, distraction-free daily fitness, diet, and photo log built with Python and [Flet](https://flet.dev).
 Designed like quick keep-style daily notes: jot meals, workouts, sets/weights, or snap photos anytime, and let Gemini compile daily or weekly reports whenever you want.
@@ -39,7 +39,7 @@ Or run in a web browser:
 ## Build Android APK
 
 ```bash
-.venv/bin/flet build apk --build-number 12 --yes
+.venv/bin/flet build apk --build-number 13 --yes
 ```
 
 ## Where Data Is Stored

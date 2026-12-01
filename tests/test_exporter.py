@@ -308,7 +308,10 @@ class ExporterTests(unittest.TestCase):
 
     def test_pdf_export_structure_xref_filters_and_unicode(self) -> None:
         self.store.commit_draft("2026-11-25", "Push + chicken + lunch ₹250 → strong")
-        md_with_unicode = _SAMPLE_WRAPUP_MD + "\n- Paid ₹250 → healthy meal 😄\n\n---\n"
+        md_with_unicode = (
+            _SAMPLE_WRAPUP_MD
+            + "\n- Paid ₹250 → healthy meal 😄 · *steady* effort `2×12 @ 30 lbs`\n\n---\n"
+        )
         self.store.save_summary(
             "2026-11-25",
             title="Push Day & Meals",
@@ -352,6 +355,8 @@ class ExporterTests(unittest.TestCase):
         streams = _extract_pdf_streams_text(full_pdf.data)
         self.assertIn("Push Day & High-Protein Recomp", streams)
         self.assertIn("Rs.250 -> healthy meal ?", streams)
+        self.assertIn("/F3 ", streams)
+        self.assertIn("/F4 ", streams)
         self.assertIn("Page 1 of ", streams)
         self.assertIn("(30 lbs)", streams)
         self.assertIn("(40 lbs)", streams)
