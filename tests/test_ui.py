@@ -622,6 +622,186 @@ class UISmokeTests(unittest.TestCase):
         self.assertEqual(len(unavailable_messages), 1)
         self.assertEqual(fake_page.dialogs, [])
 
+    def test_export_dialog_custom_window_toggles_and_pdf_zip_download_share(self) -> None:
+        store = PageStore(self.data_dir)
+        today_d = datetime.date.today()
+        old_d = (today_d - datetime.timedelta(days=12)).isoformat()
+        recent_d = (today_d - datetime.timedelta(days=1)).isoformat()
+        today_str = today_d.isoformat()
+
+        store.commit_draft(old_d, "Older oats + pushups")
+        store.commit_draft(recent_d, "3 boiled eggs\nSquats 3x10 40kg")
+        store.save_summary(
+            recent_d,
+            title="Legs & Eggs",
+            markdown=(
+                "# Legs & Eggs\n\n"
+                "## Quick Snapshot\n"
+                "- **Training:** Squats 3x10 @ 40 kg\n"
+                "- **Est. Nutrition:** ~450 kcal · ~25g protein\n\n"
+                "## Workout Breakdown\n"
+                "| Exercise | Sets × Reps | Weight / Notes |\n"
+                "| --- | --- | --- |\n"
+                "| Squats | 3 × 10 | 40 kg |\n\n"
+                "## Diet & Meals\n"
+                "| Meal / Time | Food & Portion | Est. Calories & Protein |\n"
+                "| --- | --- | --- |\n"
+                "| Breakfast | 3 boiled eggs | ~210 kcal · ~18g P |\n"
+            ),
+            html="<h1>Legs</h1>",
+            model="gemini-3.8-flash",
+        )
+        store.commit_draft(today_str, "Chicken rice")
+        store.add_photo_bytes(today_str, b"fake-jpeg-not-fatal", ext=".webp")
+
+        saved_calls: list[dict] = []
+        shared_calls: list[dict] = []
+
+        async def fake_save_file(self_picker, **kwargs):
+            saved_calls.append(kwargs)
+            return f"/downloads/{kwargs['file_name']}"
+
+        async def fake_share_files(self_share, files, **kwargs):
+            shared_calls.append({"files": files, "kwargs": kwargs})
+            return None
+
+        fake_page = _FakePage()
+        with (
+            mock.patch.dict(os.environ, {"FLET_APP_STORAGE_DATA": str(self.data_dir)}),
+            mock.patch.object(ft.FilePicker, "save_file", fake_save_file),
+            mock.patch.object(ft.Share, "share_files", fake_share_files),
+        ):
+            main.main(fake_page)
+            all_controls: list[object] = []
+            for ctrl in fake_page.controls:
+                all_controls.extend(_walk_controls(ctrl))
+
+            # Open Export from Saved Pages header button
+            pages_btn = _find_bar_button(all_controls, "Pages")
+            pages_btn.on_click(None)
+            pages_dlg = fake_page.dialogs[-1]
+            export_from_pages = next(
+                c
+                for c in _walk_controls(pages_dlg)
+                if isinstance(c, ft.TextButton) and c.content == "Export"
+            )
+            export_from_pages.on_click(None)
+            export_dlg = fake_page.dialogs[-1]
+            self.assertIsInstance(export_dlg, ft.AlertDialog)
+            self.assertEqual(export_dlg.title.value, "Export Data")
+
+            # Close and also verify Settings -> Export PDF / ZIP opens the same dialog
+            export_dlg.actions[2].on_click(None)  # Close
+            settings_btn = next(
+                c for c in all_controls if isinstance(c, ft.IconButton) and c.tooltip == "Settings"
+            )
+            settings_btn.on_click(None)
+            settings_dlg = fake_page.dialogs[-1]
+            export_from_settings = next(
+                c
+                for c in _walk_controls(settings_dlg)
+                if isinstance(c, ft.TextButton) and c.content == "Export PDF / ZIP"
+            )
+            export_from_settings.on_click(None)
+            export_dlg = fake_page.dialogs[-1]
+            dlg_controls = _walk_controls(export_dlg)
+
+            # Tap "All" preset chip and verify range expands to old_d..today_str
+            all_chip = next(
+                c
+                for c in dlg_controls
+                if isinstance(c, ft.Container)
+                and isinstance(c.content, ft.Text)
+                and c.content.value == "All"
+            )
+            all_chip.on_click(None)
+            self.assertTrue(
+                any(
+                    isinstance(c, ft.Text) and c.value == main._format_date_label(old_d)
+                    for c in dlg_controls
+                )
+            )
+            self.assertTrue(
+                any(
+                    isinstance(c, ft.Text) and "3 days" in (c.value or "")
+                    for c in dlg_controls
+                )
+            )
+
+            # Custom "From" DatePicker narrows window to recent_d..today_str
+            from_pill = next(
+                c for c in dlg_controls if isinstance(c, ft.Container) and c.tooltip == "Start date"
+            )
+            from_pill.on_click(None)
+            picker = fake_page.dialogs[-1]
+            self.assertIsInstance(picker, ft.DatePicker)
+            picker.value = datetime.date.fromisoformat(recent_d)
+            picker.on_change(ft.ControlEvent(name="change", control=picker))
+            fake_page.pop_dialog()
+            self.assertTrue(
+                any(
+                    isinstance(c, ft.Text) and "2 days" in (c.value or "")
+                    for c in dlg_controls
+                )
+            )
+
+            # Toggle switches: turning all 3 off disables Download & Share
+            diet_sw = next(
+                c for c in dlg_controls if isinstance(c, ft.Switch) and c.tooltip == "Include Diet & Meals"
+            )
+            wo_sw = next(
+                c
+                for c in dlg_controls
+                if isinstance(c, ft.Switch) and c.tooltip == "Include Workouts & Activity"
+            )
+            img_sw = next(
+                c for c in dlg_controls if isinstance(c, ft.Switch) and c.tooltip == "Include Images / Photos"
+            )
+            share_btn = export_dlg.actions[0]
+            download_btn = export_dlg.actions[1]
+
+            diet_sw.value = False
+            diet_sw.on_change(None)
+            wo_sw.value = False
+            wo_sw.on_change(None)
+            img_sw.value = False
+            img_sw.on_change(None)
+            self.assertTrue(download_btn.disabled)
+            self.assertTrue(share_btn.disabled)
+
+            # Turn Workouts back on (Diet=No, Workouts=Yes, Images=Yes) and Download PDF
+            wo_sw.value = True
+            wo_sw.on_change(None)
+            img_sw.value = True
+            img_sw.on_change(None)
+            self.assertFalse(download_btn.disabled)
+            asyncio.run(download_btn.on_click(None))
+            self.assertEqual(len(saved_calls), 1)
+            self.assertTrue(saved_calls[0]["file_name"].endswith("_workouts.pdf"))
+            self.assertTrue(saved_calls[0]["src_bytes"].startswith(b"%PDF-1.4\n"))
+
+            # Switch format to ZIP, enable Diet, disable Images, and Share ZIP
+            zip_card = next(
+                c
+                for c in dlg_controls
+                if isinstance(c, ft.Container)
+                and isinstance(c.content, ft.Column)
+                and any(isinstance(t, ft.Text) and t.value == "ZIP" for t in c.content.controls)
+            )
+            zip_card.on_click(None)
+            diet_sw.value = True
+            diet_sw.on_change(None)
+            img_sw.value = False
+            img_sw.on_change(None)
+            asyncio.run(share_btn.on_click(None))
+            self.assertEqual(len(shared_calls), 1)
+            shared_file = shared_calls[0]["files"][0]
+            self.assertTrue(shared_file.name.endswith(".zip"))
+            self.assertEqual(shared_file.mime_type, "application/zip")
+            self.assertTrue(shared_file.data.startswith(b"PK"))
+
+            export_dlg.actions[2].on_click(None)  # Close
+
 
 if __name__ == "__main__":
     unittest.main()

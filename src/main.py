@@ -12,6 +12,12 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from camera import open_camera_dialog  # noqa: E402
+from exporter import (  # noqa: E402
+    ExportOptions,
+    build_export,
+    compute_export_stats,
+    get_all_data_bounds,
+)
 from gemini_service import (  # noqa: E402
     MODEL_OPTIONS,
     GeminiError,
@@ -69,6 +75,14 @@ def _format_week_range_label(week_start: str, week_end: str) -> str:
     if start_d.month == end_d.month and start_d.year == end_d.year:
         return f"{start_d.strftime('%b')} {start_d.day}–{end_d.day}"
     return f"{start_d.strftime('%b')} {start_d.day} – {end_d.strftime('%b')} {end_d.day}"
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.0f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
 async def auto_email_previous_day(
@@ -168,6 +182,7 @@ def main(page: ft.Page) -> None:
 
     file_picker = ft.FilePicker()
     clipboard = ft.Clipboard()
+    share_service = ft.Share()
 
     date_text = ft.Text(
         _format_date_label(current_date),
@@ -865,6 +880,10 @@ def main(page: ft.Page) -> None:
             close_settings()
             show_message("Settings saved")
 
+        def open_export_from_settings(_: object = None) -> None:
+            close_settings()
+            handle_open_export()
+
         dialog = ft.AlertDialog(
             modal=False,
             bgcolor=SURFACE_COLOR,
@@ -903,6 +922,20 @@ def main(page: ft.Page) -> None:
                         recipient_field,
                         ft.Row(spacing=8, controls=[smtp_host_field, smtp_port_field]),
                         attach_photos_cb,
+                        ft.Divider(height=1, color=BORDER_COLOR),
+                        ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Text("Data Export", size=13, weight=ft.FontWeight.W_500, color=MUTED_COLOR),
+                                ft.TextButton(
+                                    content="Export PDF / ZIP",
+                                    icon=ft.Icons.DOWNLOAD,
+                                    style=ft.ButtonStyle(color=ACCENT_COLOR),
+                                    on_click=open_export_from_settings,
+                                ),
+                            ],
+                        ),
                     ],
                 ),
             ),
@@ -1641,6 +1674,451 @@ def main(page: ft.Page) -> None:
         if should_auto_generate:
             page.run_task(run_weekly_generation, week_start, week_end)
 
+    def handle_open_export(_: object = None) -> None:
+        finish_editing_locked()
+        flush_pending_save()
+
+        today_d = datetime.date.today()
+        init_start, init_end, _ = week_bounds(current_date, today=today_d)
+        start_date = init_start
+        end_date = init_end
+        selected_fmt = "pdf"
+        export_open = True
+        busy = False
+
+        from_date_text = ft.Text(
+            _format_date_label(start_date),
+            size=13,
+            weight=ft.FontWeight.W_500,
+            color=TEXT_COLOR,
+        )
+        to_date_text = ft.Text(
+            _format_date_label(end_date),
+            size=13,
+            weight=ft.FontWeight.W_500,
+            color=TEXT_COLOR,
+        )
+
+        def close_export(_: object = None) -> None:
+            nonlocal export_open
+            if not export_open:
+                return
+            export_open = False
+            try:
+                page.pop_dialog()
+            except Exception:
+                pass
+            page.update()
+
+        def handle_export_dismiss(_: object = None) -> None:
+            nonlocal export_open
+            export_open = False
+
+        def open_bound_picker(which: str) -> None:
+            if busy:
+                return
+            current_val = datetime.date.fromisoformat(start_date if which == "start" else end_date)
+
+            def handle_picked(e: ft.ControlEvent) -> None:
+                nonlocal start_date, end_date
+                picked = e.control.value
+                if isinstance(picked, datetime.datetime):
+                    picked = picked.date()
+                if not isinstance(picked, datetime.date):
+                    return
+                picked_str = picked.isoformat()
+                if which == "start":
+                    start_date = picked_str
+                    if start_date > end_date:
+                        end_date = start_date
+                else:
+                    end_date = picked_str
+                    if end_date < start_date:
+                        start_date = end_date
+                if export_open:
+                    refresh_preview()
+                    page.update()
+
+            picker = ft.DatePicker(
+                value=current_val,
+                first_date=datetime.date(2020, 1, 1),
+                last_date=datetime.date(2035, 12, 31),
+                on_change=handle_picked,
+            )
+            page.show_dialog(picker)
+            page.update()
+
+        from_pill = ft.Container(
+            expand=True,
+            bgcolor=BG_COLOR,
+            border_radius=10,
+            border=ft.Border.all(1, BORDER_COLOR),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            ink=True,
+            tooltip="Start date",
+            on_click=lambda _: open_bound_picker("start"),
+            content=ft.Column(
+                spacing=2,
+                tight=True,
+                controls=[
+                    ft.Text("From", size=11, color=MUTED_COLOR),
+                    from_date_text,
+                ],
+            ),
+        )
+        to_pill = ft.Container(
+            expand=True,
+            bgcolor=BG_COLOR,
+            border_radius=10,
+            border=ft.Border.all(1, BORDER_COLOR),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            ink=True,
+            tooltip="End date",
+            on_click=lambda _: open_bound_picker("end"),
+            content=ft.Column(
+                spacing=2,
+                tight=True,
+                controls=[
+                    ft.Text("To", size=11, color=MUTED_COLOR),
+                    to_date_text,
+                ],
+            ),
+        )
+
+        preset_specs = [
+            ("week", "This Week"),
+            ("7d", "Last 7d"),
+            ("30d", "Last 30d"),
+            ("all", "All"),
+        ]
+        preset_chips: list[tuple[str, ft.Container, ft.Text]] = []
+
+        def _preset_range(key: str) -> tuple[str, str] | None:
+            if key == "week":
+                s, e_str, _ = week_bounds(today_d, today=today_d)
+                return s, e_str
+            if key == "7d":
+                return (today_d - datetime.timedelta(days=6)).isoformat(), today_d.isoformat()
+            if key == "30d":
+                return (today_d - datetime.timedelta(days=29)).isoformat(), today_d.isoformat()
+            return get_all_data_bounds(store)
+
+        def apply_preset(key: str) -> None:
+            nonlocal start_date, end_date
+            if busy:
+                return
+            bounds = _preset_range(key)
+            if bounds is None:
+                start_date = today_d.isoformat()
+                end_date = today_d.isoformat()
+            else:
+                start_date, end_date = bounds
+            refresh_preview()
+            page.update()
+
+        for key, label in preset_specs:
+            chip_label = ft.Text(label, size=11, color=TEXT_COLOR, weight=ft.FontWeight.W_500)
+            chip_box = ft.Container(
+                bgcolor=BG_COLOR,
+                border_radius=14,
+                border=ft.Border.all(1, BORDER_COLOR),
+                padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+                ink=True,
+                on_click=lambda _, k=key: apply_preset(k),
+                content=chip_label,
+            )
+            preset_chips.append((key, chip_box, chip_label))
+
+        pdf_title_txt = ft.Text("PDF", size=13, weight=ft.FontWeight.W_600, color=ACCENT_COLOR)
+        pdf_sub_txt = ft.Text("Readable report", size=11, color=MUTED_COLOR)
+        zip_title_txt = ft.Text("ZIP", size=13, weight=ft.FontWeight.W_600, color=TEXT_COLOR)
+        zip_sub_txt = ft.Text("Files & backup", size=11, color=MUTED_COLOR)
+
+        def select_fmt(fmt_val: str) -> None:
+            nonlocal selected_fmt
+            if busy:
+                return
+            selected_fmt = fmt_val
+            refresh_preview()
+            page.update()
+
+        pdf_card = ft.Container(
+            expand=True,
+            bgcolor=LOCKED_BG,
+            border_radius=10,
+            border=ft.Border.all(1, ACCENT_COLOR),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            ink=True,
+            on_click=lambda _: select_fmt("pdf"),
+            content=ft.Column(spacing=2, tight=True, controls=[pdf_title_txt, pdf_sub_txt]),
+        )
+        zip_card = ft.Container(
+            expand=True,
+            bgcolor=BG_COLOR,
+            border_radius=10,
+            border=ft.Border.all(1, BORDER_COLOR),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            ink=True,
+            on_click=lambda _: select_fmt("zip"),
+            content=ft.Column(spacing=2, tight=True, controls=[zip_title_txt, zip_sub_txt]),
+        )
+
+        def _make_toggle_row(
+            title: str,
+            subtitle: str,
+            tooltip_text: str,
+        ) -> tuple[ft.Container, ft.Switch, ft.Text]:
+            badge_txt = ft.Text(
+                "Yes",
+                size=12,
+                weight=ft.FontWeight.W_500,
+                color=ACCENT_COLOR,
+                width=26,
+                text_align=ft.TextAlign.RIGHT,
+            )
+            sw = ft.Switch(
+                value=True,
+                active_color=ACCENT_COLOR,
+                tooltip=tooltip_text,
+                on_change=lambda _: (refresh_preview(), page.update()),
+            )
+            row_box = ft.Container(
+                bgcolor=BG_COLOR,
+                border_radius=10,
+                border=ft.Border.all(1, BORDER_COLOR),
+                padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                content=ft.Row(
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Column(
+                            spacing=1,
+                            tight=True,
+                            expand=True,
+                            controls=[
+                                ft.Text(title, size=13, weight=ft.FontWeight.W_500, color=TEXT_COLOR),
+                                ft.Text(subtitle, size=11, color=MUTED_COLOR),
+                            ],
+                        ),
+                        badge_txt,
+                        sw,
+                    ],
+                ),
+            )
+            return row_box, sw, badge_txt
+
+        diet_row, diet_switch, diet_badge = _make_toggle_row(
+            "Diet & Meals",
+            "Food logs, calories & macros",
+            "Include Diet & Meals",
+        )
+        workouts_row, workouts_switch, workouts_badge = _make_toggle_row(
+            "Workouts & Activity",
+            "Weights, cardio & steps",
+            "Include Workouts & Activity",
+        )
+        images_row, images_switch, images_badge = _make_toggle_row(
+            "Images / Photos",
+            "Embed photos in PDF / bundle in ZIP",
+            "Include Images / Photos",
+        )
+
+        preview_text = ft.Text("", size=12, color=MUTED_COLOR)
+        hint_text = ft.Text("", size=11, color=MUTED_COLOR, visible=False)
+
+        share_btn = ft.TextButton(
+            content="Share",
+            icon=ft.Icons.SHARE,
+            style=ft.ButtonStyle(color=TEXT_COLOR),
+        )
+        download_btn = ft.Button(
+            content="Download",
+            icon=ft.Icons.DOWNLOAD,
+            style=ft.ButtonStyle(bgcolor=ACCENT_COLOR, color="#111318"),
+        )
+        close_btn = ft.TextButton(
+            content="Close",
+            style=ft.ButtonStyle(color=MUTED_COLOR),
+            on_click=close_export,
+        )
+
+        def refresh_preview() -> None:
+            from_date_text.value = _format_date_label(start_date)
+            to_date_text.value = _format_date_label(end_date)
+
+            for key, chip_box, chip_label in preset_chips:
+                bounds = _preset_range(key)
+                is_active = bounds is not None and bounds == (start_date, end_date)
+                chip_box.border = ft.Border.all(1, ACCENT_COLOR if is_active else BORDER_COLOR)
+                chip_box.bgcolor = LOCKED_BG if is_active else BG_COLOR
+                chip_label.color = ACCENT_COLOR if is_active else TEXT_COLOR
+
+            is_pdf = selected_fmt == "pdf"
+            pdf_card.border = ft.Border.all(1, ACCENT_COLOR if is_pdf else BORDER_COLOR)
+            pdf_card.bgcolor = LOCKED_BG if is_pdf else BG_COLOR
+            pdf_title_txt.color = ACCENT_COLOR if is_pdf else TEXT_COLOR
+            zip_card.border = ft.Border.all(1, ACCENT_COLOR if not is_pdf else BORDER_COLOR)
+            zip_card.bgcolor = LOCKED_BG if not is_pdf else BG_COLOR
+            zip_title_txt.color = ACCENT_COLOR if not is_pdf else TEXT_COLOR
+
+            diet_on = bool(diet_switch.value)
+            workouts_on = bool(workouts_switch.value)
+            images_on = bool(images_switch.value)
+
+            diet_badge.value = "Yes" if diet_on else "No"
+            diet_badge.color = ACCENT_COLOR if diet_on else MUTED_COLOR
+            workouts_badge.value = "Yes" if workouts_on else "No"
+            workouts_badge.color = ACCENT_COLOR if workouts_on else MUTED_COLOR
+            images_badge.value = "Yes" if images_on else "No"
+            images_badge.color = ACCENT_COLOR if images_on else MUTED_COLOR
+
+            diet_switch.disabled = busy
+            workouts_switch.disabled = busy
+            images_switch.disabled = busy
+
+            stats = compute_export_stats(store, start_date, end_date)
+            can_export = True
+            hint_text.visible = False
+
+            if stats.days_logged == 0:
+                preview_text.value = "No logs recorded in this date window."
+                preview_text.color = MUTED_COLOR
+                can_export = False
+            elif not (diet_on or workouts_on or images_on):
+                preview_text.value = "Turn on at least one data toggle above."
+                preview_text.color = DANGER_COLOR
+                can_export = False
+            elif not diet_on and not workouts_on and images_on and stats.photo_count == 0:
+                preview_text.value = "No photos in selected date window."
+                preview_text.color = MUTED_COLOR
+                can_export = False
+            else:
+                d_noun = "day" if stats.days_logged == 1 else "days"
+                s_noun = "summary" if stats.summaries_count == 1 else "summaries"
+                parts = [f"{stats.days_logged} {d_noun}", f"{stats.summaries_count} {s_noun}"]
+                if images_on:
+                    p_noun = "photo" if stats.photo_count == 1 else "photos"
+                    if stats.photo_count:
+                        parts.append(f"{stats.photo_count} {p_noun} (~{_format_bytes(stats.photo_bytes)})")
+                    else:
+                        parts.append("0 photos")
+                else:
+                    parts.append("Photos excluded")
+                preview_text.value = " · ".join(parts)
+                preview_text.color = MUTED_COLOR
+
+                if (diet_on != workouts_on) and stats.unsummarized_count > 0:
+                    u_noun = "day" if stats.unsummarized_count == 1 else "days"
+                    hint_text.value = (
+                        f"{stats.unsummarized_count} unsummarized {u_noun} will export raw uncategorized notes."
+                    )
+                    hint_text.visible = True
+
+            if busy:
+                preview_text.value = f"Building {selected_fmt.upper()}..."
+                preview_text.color = ACCENT_COLOR
+
+            download_btn.disabled = busy or not can_export
+            share_btn.disabled = busy or not can_export
+
+        async def run_export(action: str) -> None:
+            nonlocal busy
+            if busy:
+                return
+            options = ExportOptions(
+                start_date=start_date,
+                end_date=end_date,
+                fmt=selected_fmt,
+                include_images=bool(images_switch.value),
+                include_diet=bool(diet_switch.value),
+                include_workouts=bool(workouts_switch.value),
+            )
+            busy = True
+            refresh_preview()
+            page.update()
+            try:
+                latest_settings = settings_store.load()
+                result = await asyncio.to_thread(
+                    build_export,
+                    store,
+                    options,
+                    body_profile=latest_settings.body_profile,
+                    fitness_goal=latest_settings.fitness_goal,
+                )
+                if action == "download":
+                    saved_path = await file_picker.save_file(
+                        dialog_title="Save data export",
+                        file_name=result.filename,
+                        file_type=ft.FilePickerFileType.CUSTOM,
+                        allowed_extensions=[selected_fmt],
+                        src_bytes=result.data,
+                    )
+                    if saved_path:
+                        show_message(f"Saved {result.filename}")
+                else:
+                    await share_service.share_files(
+                        [
+                            ft.ShareFile(
+                                data=result.data,
+                                mime_type=result.mime_type,
+                                name=result.filename,
+                            )
+                        ],
+                        title="Daily Log Export",
+                        subject=result.filename,
+                    )
+            except Exception as exc:
+                show_message(f"Export failed: {exc}")
+            finally:
+                busy = False
+                if export_open:
+                    refresh_preview()
+                    page.update()
+
+        async def handle_share_click(_: object) -> None:
+            await run_export("share")
+
+        async def handle_download_click(_: object) -> None:
+            await run_export("download")
+
+        share_btn.on_click = handle_share_click
+        download_btn.on_click = handle_download_click
+
+        refresh_preview()
+
+        dialog = ft.AlertDialog(
+            modal=False,
+            bgcolor=SURFACE_COLOR,
+            title=ft.Text("Export Data", size=17, color=TEXT_COLOR),
+            content=ft.Container(
+                width=340,
+                height=440,
+                content=ft.Column(
+                    scroll=ft.ScrollMode.AUTO,
+                    spacing=10,
+                    controls=[
+                        ft.Text("Date Window", size=12, weight=ft.FontWeight.W_500, color=ACCENT_COLOR),
+                        ft.Row(spacing=6, wrap=True, controls=[chip for _, chip, _ in preset_chips]),
+                        ft.Row(spacing=8, controls=[from_pill, to_pill]),
+                        ft.Text("Format", size=12, weight=ft.FontWeight.W_500, color=ACCENT_COLOR),
+                        ft.Row(spacing=8, controls=[pdf_card, zip_card]),
+                        ft.Text("Include in Export", size=12, weight=ft.FontWeight.W_500, color=ACCENT_COLOR),
+                        diet_row,
+                        workouts_row,
+                        images_row,
+                        ft.Divider(height=1, color=BORDER_COLOR),
+                        preview_text,
+                        hint_text,
+                    ],
+                ),
+            ),
+            actions=[share_btn, download_btn, close_btn],
+            actions_alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            on_dismiss=handle_export_dismiss,
+        )
+        page.show_dialog(dialog)
+        page.update()
+
     async def handle_camera_click(_: object) -> None:
         finish_editing_locked()
         flush_pending_save()
@@ -1770,10 +2248,26 @@ def main(page: ft.Page) -> None:
             close_pages()
             handle_open_weekly(current_date)
 
+        def open_export_from_pages(_: object) -> None:
+            close_pages()
+            handle_open_export()
+
         dialog = ft.AlertDialog(
             modal=False,
             bgcolor=SURFACE_COLOR,
-            title=ft.Text("Saved Pages", size=17, color=TEXT_COLOR),
+            title=ft.Row(
+                spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Text("Saved Pages", size=17, color=TEXT_COLOR, expand=True),
+                    ft.TextButton(
+                        content="Export",
+                        icon=ft.Icons.DOWNLOAD,
+                        style=ft.ButtonStyle(color=ACCENT_COLOR),
+                        on_click=open_export_from_pages,
+                    ),
+                ],
+            ),
             content=body,
             actions=[
                 ft.TextButton(

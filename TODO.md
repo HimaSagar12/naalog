@@ -8,7 +8,7 @@
 - Inside the photo preview dialog, allow adding an optional 1-line note or time override (e.g., `"10:30 breakfast"`), useful when sharing screenshots, cropped images, or WhatsApp-forwarded photos whose EXIF metadata was stripped.
 
 ## 3. Backup & Signing Improvements
-- Add one-tap `.zip` backup/export & restore for all daily logs, photos, and summaries.
+- Custom date-window PDF and ZIP export (with Diet / Workouts / Images toggles) shipped in `v0.7.0`; one-tap `.zip` restore remains.
 - Configure a permanent Android upload/release keystore in `pyproject.toml` instead of relying on debug key signing across devices.
 
 ## 4. HTML Email Horizontal Dividers (`<hr>`)
